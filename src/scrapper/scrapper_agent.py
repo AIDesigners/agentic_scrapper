@@ -33,6 +33,9 @@ import statistics
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from langchain_openai import ChatOpenAI
 from harness_framework import build_graph
+from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME, LLM_BASE_CONTEXT_LEN, LLM_MAX_OUTPUT_TOKENS, \
+                       SERVITOR_BASE_URL, SERVITOR_API_KEY, SERVITOR_MODEL_NAME, \
+                       LLM_READ_TIMEOUT_S, LLM_PING_TIMEOUT_S, PERPLEXITY_TIMEOUT_S
 
 
 # =====================================================================
@@ -87,36 +90,6 @@ from harness_framework import build_graph
 #
 # =====================================================================
 
-BASE_URL="http://ifo4:8000"
-BASE_API_KEY="alex_llm_qwen"
-MODEL_NAME="unsloth/Qwen3.8-27B-NVFP4"
-LLM_BASE_CONTEXT_LEN = 163840 # 131072 # 196608
-LLM_MAX_OUTPUT_TOKENS = 32768
-# --- The perplexity servitor (a llama.cpp wrapper running a small model on
-# a dedicated host): the post-accept perplexity of a story is measured
-# against this model, not against the big base LLM.
-SERVITOR_BASE_URL = "http://ifo4:8002"
-SERVITOR_API_KEY = "alex_llm_qwen"
-SERVITOR_MODEL_NAME = "qwen35-4b"
-# --- LLM / broker liveness tuning (env-overridable) ---
-# Busy vLLM (max-num-seqs 1) queues a request behind the in-flight
-# generation, so a single call can legitimately take a long time in a slow
-# environment: the read timeout of the LLM client is capped at 2h by default
-# (LLM_READ_TIMEOUT, seconds) - long enough for busy servers, short enough
-# to bound a wedged one - and the SDK-level retries are disabled
-# (max_retries=0) so the harness attempt budget is the single retry
-# authority. A truly dead vLLM peer is surfaced by the default TCP keepalive
-# (langchain-openai) in about 2 minutes, independent of the read timeout.
-LLM_READ_TIMEOUT_S = float(os.environ.get("LLM_READ_TIMEOUT", "7200"))
-# The startup health gate sends a trivial "ping" generation, which on a busy
-# server queues behind the in-flight generation: give it 600s by default
-# (LLM_PING_TIMEOUT, seconds) instead of failing a healthy-but-busy server.
-LLM_PING_TIMEOUT_S = float(os.environ.get("LLM_PING_TIMEOUT", "600"))
-# The post-accept perplexity measurement (monitoring only) is a single
-# prompt-scoring pass over the whole story on the servitor's dedicated
-# host: 300s bounds a wedged servitor without queueing behind long
-# extraction generations on the base LLM.
-PERPLEXITY_TIMEOUT_S = 300.0
 # Zero-width characters (BOM, ZWSP, ZWJ, ZWNJ, word joiner): the servitor
 # rebuilds each token's "bytes" from DETOKENIZED text, and detokenization
 # drops those characters - silently missing bytes in the response.
@@ -164,6 +137,7 @@ if DEBUG:
 # This module was moved to the src/ directory root; it is importable
 # thanks to the sys.path insertion above.
 from rabbit_driver import RabbitMQClient
+from monitor_server import MonitorLogger
 
 # The RabbitMQ queues of the pipeline (see the data flow above):
 CRAWLER_JSON_QUEUE = "crawler_json_queue"     # input - raw-HTML file references published by the crawler
@@ -1015,7 +989,7 @@ async def _news_story_perplexity(story : str, llm_servitor : Optional[httpx.Asyn
 #   4. Log a summary and return the run error code.
 # ------------------------------------------------------------------
 async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncClient, pages_max : int,
-                              retries_max : int, rabbit_manager : RabbitMQClient) -> int :
+                              retries_max : int, rabbit_manager : RabbitMQClient, monitor_logger : Optional[MonitorLogger]) -> int :
 
     # --- Graph Assembly ---
     # The compiled graph is built from the GENERIC agentic harness of
@@ -1067,41 +1041,19 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
     # compressed to news/<crawl date>/, and publishes the story metadata
     # (path + title + perplexity - no story text) to the processed-stories
     # queue AND acknowledges the input message atomically in one AMQP
-    # transaction (or logs progress in readonly/debug mode). The loop stops
-    # when the saved-pages counter reaches the limit, the queue is
-    # exhausted, or (readonly) the queue cycles back to an already-seen file.
-    async def iter_queue_messages() :
-        seen_file_paths : set = set()
-        while True :
-            if ( pages_max >= 0 and pages_saved >= pages_max ) : break  # break on pages limit
-            # Pull the next message WITHOUT acknowledging it (enforced manual
-            # ack - there is no automatic-ack option): it stays unacknowledged
-            # until its processing is done (the settle at the end of the
-            # loop), so a worker crash requeues it instead of losing it. In
-            # readonly mode the settle is a non-destructive requeue of the
-            # head message.
-            (status, message) = await rabbit_manager.receive_json(queue_name=CRAWLER_JSON_QUEUE)
-            if status != 1 or message is None : break  # the queue is exhausted (or not connected)
-            if rabbit_manager.readonly :
-                # The readonly run always re-reads the (requeued) head
-                # message: if we have seen this file in this run already,
-                # the queue cycled back to it - stop instead of looping
-                # forever on the same file. Settle the just-pulled head
-                # message first (non-destructive requeue in readonly mode)
-                # so nothing is left in flight (unacknowledged) when the
-                # run stops.
-                file_path_key = message.get("file_path")
-                if file_path_key in seen_file_paths :
-                    await rabbit_manager.ack_pending()
-                    break
-                seen_file_paths.add(file_path_key)
-            yield message
-
+    # transaction (or logs progress in readonly/debug mode). The loop (the
+    # driver's iter_queue_json) stops when the queue is exhausted, the
+    # pages_max message budget is spent (checked before the next pull, so
+    # nothing is left in flight at the stop), or (readonly) the queue cycles
+    # back to an already-seen file.
     html_file_name = ""
-    async for message in iter_queue_messages() :
+    async for message in rabbit_manager.iter_queue_json(queue_name=CRAWLER_JSON_QUEUE,
+                                                        max_messages=pages_max) :
         source_file_path = message.get("file_path")
         if not source_file_path :
             logger.error(f"Malformed queue message (no file_path): {message}")
+            if monitor_logger :
+                monitor_logger.emit("rabbit_in", "Failure", doc_url=str(message)[:200], message="malformed queue message (no file_path)")
             # Settle the in-flight message: it is unprocessable. In production
             # mode it is discarded (acked); in readonly mode the settle is a
             # non-destructive requeue of the head message.
@@ -1109,6 +1061,8 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
             continue
         html_file_name = os.path.basename(source_file_path)
         logger.debug(f"Read queue message: {html_file_name} (url: {message.get('url', '')})")
+        if monitor_logger :
+            monitor_logger.emit("rabbit_in", "OK", doc_url=source_file_path)
 
         # Upload: read the raw HTML of the current file from disk
         try :
@@ -1116,6 +1070,8 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
                 file_content = f.read()
         except Exception as e :
             logger.error(f"Failed to upload {source_file_path}, error: {e}")
+            if monitor_logger :
+                monitor_logger.emit("harness", "Failure", doc_url=source_file_path, message=f"upload failed: {e}")
             # Settle the in-flight message: the file is unreadable. In
             # production mode it is discarded (acked); in readonly mode the
             # settle is a non-destructive requeue of the head message.
@@ -1130,6 +1086,8 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
         # audits skip).
         if not file_content or not file_content.strip() :
             logger.error(f"No content uploaded for {html_file_name}. Skipping the file.")
+            if monitor_logger :
+                monitor_logger.emit("harness", "Failure", doc_url=source_file_path, message="no content in the file")
             await rabbit_manager.ack_pending()
             continue
 
@@ -1149,6 +1107,9 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
         llm_verdict = (state.get("llm_audit_history") or [{}])[-1]
         accepted = llm_verdict.get("verdict") == "pass"
         story = str(state["process_history"][-1].get("article", "")).strip() if accepted else ""
+        if accepted :
+            if monitor_logger :
+                monitor_logger.emit("harness", "OK", doc_url=source_file_path)
         requeue = False
         atomically_settled = False
         if story :
@@ -1158,10 +1119,14 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
             ppl = await _news_story_perplexity(story, llm_servitor=llm_servitor)
             if ppl.get("ppl_per_word") is None :
                 logger.error(f"{html_file_name}: PERPLEXITY failed: {ppl.get('ppl_error')}")
+                if monitor_logger :
+                    monitor_logger.emit("perplexity", "Failure", doc_url=source_file_path, message=str(ppl.get("ppl_error", ""))[:200])
             else :
                 logger.info(f"{html_file_name}: PERPLEXITY ppl_per_word={ppl['ppl_per_word']} "
                             f"(ppl_per_token={ppl['ppl_per_token']}, tokens={ppl['ppl_tokens']}, words={ppl['ppl_words']}, "
                             f"ppls={ppl.get('ppls')}, ppl_frag_p90={ppl.get('ppl_frag_p90')})")
+                if monitor_logger :
+                    monitor_logger.emit("perplexity", "OK", doc_url=source_file_path, score=ppl["ppl_per_word"])
 
             # Save the story document, compressed, to the news directory:
             # the sibling of the source HTML root (./html -> ./news), with
@@ -1210,6 +1175,8 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
                 if publish_status == 1 :
                     pages_saved += 1
                     atomically_settled = True
+                    if monitor_logger :
+                        monitor_logger.emit("rabbit_out", "OK", doc_url=source_file_path)
                 else :
                     # The atomic publish+ack failed: requeue the message so
                     # the story is processed (and published) again by this or
@@ -1218,6 +1185,8 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
                     # the input message and requeue_pending() below is a
                     # harmless no-op on the cleared in-flight state.)
                     logger.error(f"Failed to atomically publish+ack the story for {html_file_name}; the message will be requeued.")
+                    if monitor_logger :
+                        monitor_logger.emit("rabbit_out", "Failure", doc_url=source_file_path, message="atomic publish+ack failed; the message is requeued")
                     requeue = True
         else :
             # No usable story (budget exhausted, a process error, or a
@@ -1226,6 +1195,8 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
             fail_note = str(llm_verdict.get("fail_stuff", "")).strip()[:200]
             logger.warning(f"{html_file_name}: extraction failed after {attempts} attempt(s): "
                            f"{fail_note or 'no audit detail'}")
+            if monitor_logger :
+                monitor_logger.emit("harness", "Warning", doc_url=source_file_path, message=fail_note or "no audit detail")
         # Settle the in-flight message now that its processing has fully
         # completed:
         #  * requeue   - the atomic publish+ack failed (and the channel is
@@ -1269,6 +1240,11 @@ async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
     #   automatically on the way out, and the driver's error code becomes
     #   the return value of this function.
     # ------------------------------------------------------------------
+    # Pipeline monitor: probe the local monitor server once at start - the
+    # stage events are reported to it while it is up and skipped otherwise
+    # (monitor_logger is None when the monitor is unavailable).
+    monitor_logger = MonitorLogger.connect("scrapper_agent")
+
     # Plug-in LLM.
     # chat_template_kwargs (vLLM) are set on the client via extra_body:
     # a per-call RunnableConfig is NOT forwarded to the OpenAI-compatible API
@@ -1347,7 +1323,7 @@ async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
 
             # Launch agents
             agentic_error_code = await run_agentic_scraper(llm_base=llm_base, llm_servitor=llm_servitor, pages_max=pages_max,
-                                                           retries_max=retries_max, rabbit_manager=rabbit_manager)
+                                                           retries_max=retries_max, rabbit_manager=rabbit_manager, monitor_logger=monitor_logger)
     finally :
         await llm_servitor.aclose()
 
