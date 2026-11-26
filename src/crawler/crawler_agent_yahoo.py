@@ -85,10 +85,11 @@ from langchain_core.messages import SystemMessage, AIMessage, HumanMessage, Remo
 from langgraph.graph import StateGraph, START, END
 
 from web_tools import clean_dom, BrowserProxy, StealthMCPManager
-from agent_tools import BASE_URL, BASE_API_KEY, MODEL_NAME
+from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME
 
 from rabbit_driver import RabbitMQClient
 from redis_driver import RedisDBClient
+from monitor_server import MonitorLogger
 
 
 # --- Yahoo Finance crawl defaults ------------------------------------------
@@ -101,7 +102,7 @@ NEWS_PATH_MARK = "/news/"
 FINANCE_HOST_SUFFIX = ".finance.yahoo.com"
 
 # --- LLM (vLLM) settings - shared endpoint constants (BASE_URL / BASE_API_KEY
-# / MODEL_NAME) come from agent_tools; only the context/output budgets are
+# / MODEL_NAME) come from llm_config; only the context/output budgets are
 # yahoo-specific ------------------------------------------------------------
 LLM_BASE_CONTEXT_LEN = 188416
 LLM_MAX_OUTPUT_TOKENS = 32768
@@ -152,7 +153,7 @@ def is_yahoo_news_url(url: str) -> bool:
 async def get_prompt_tokens_length(prompt: str) -> int :
     """
     Count the tokens of a string via the vLLM /tokenize endpoint.
-    The Yahoo-crawler-local copy of the agent_tools token counter: this
+    The Yahoo-crawler-local copy of the crawler_agent token counter: this
     crawler's LLM is tools-free (no bound tools, so the tools token count
     is 0), so this helper counts the classification prompt itself and the
     shared tools-flavored get_tools_tokens_length helper is not used here.
@@ -286,7 +287,7 @@ _FIRST_STORY_REVEAL_JS = r"""
 #   --------   A G E N T I C   P A R T   --------
 
 # The LLM endpoint constants are NOT cloned here: the single canonical copies
-# live in agent_tools.py and are imported above. The prompt token counter
+# live in llm_config.py and are imported above. The prompt token counter
 # (get_prompt_tokens_length) is defined locally: this crawler's LLM has no
 # tools, so the shared tools-flavored helper does not apply.
 
@@ -355,7 +356,8 @@ class CrawlerPublishError(Exception):
 async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPManager,
                                     llm_base_context_len : int, llm_base : ChatOpenAI,
                                     deepness_max : int, pages_max : int, retries_max : int,
-                                    html_folder_name : str, rabbit_manager : RabbitMQClient, redis_manager : RedisDBClient) -> int :
+                                    html_folder_name : str, rabbit_manager : RabbitMQClient, redis_manager : RedisDBClient,
+                                    monitor_logger : Optional[MonitorLogger]) -> int :
     """
     Main entry point of the Yahoo Finance news crawler.
     Specialized clone of the run_agentic_crawler function (crawler_agent.py)
@@ -527,7 +529,12 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
                 break
         if not state["browser_state"][0] :
             logger.warning(f"EMPTY PAGE after {state['retries_max'] + 1} attempts. Moving on: {state['url_current']}")
+            if monitor_logger :
+                monitor_logger.emit("web_access", "Failure", doc_url=state["url_current"],
+                                     message=f"empty page after {state['retries_max'] + 1} attempts")
             return None # Exhausted refetches
+        if monitor_logger :
+            monitor_logger.emit("web_access", "OK", doc_url=state["url_current"])
 
         # --- 2. FIRST-STORY "MORE CONTENT" CHECK (Yahoo-specific, NO LLM) ---
         # is_root is captured here, BEFORE the link-extraction push below (the
@@ -670,6 +677,9 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
                                   timeout=300.0 )
         except Exception as e :
             logger.error(f"LLM CLASSIFICATION FAILED (page discarded, NOT marked visited): url={state['url_current']}, error={e}")
+            if monitor_logger :
+                monitor_logger.emit("page_classify_agent", "Failure", doc_url=state["url_current"],
+                                     message=str(e)[:200])
             state["browser_state"][0] = ""
             return None
 
@@ -684,12 +694,21 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
             verdict_match = re.search(r'VERDICT:\s*(STORY|IRRELEVANT)', content, re.IGNORECASE) if content else None
             if verdict_match :
                 verdict = verdict_match.group(1).upper()
+                if monitor_logger :
+                    monitor_logger.emit("page_classify_agent", "OK", doc_url=state["url_current"],
+                                         message=f"verdict={verdict}")
             else                :
                 verdict = "IRRELEVANT"
                 logger.warning(f"UNPARSEABLE VERDICT (defaulted to IRRELEVANT): {state['url_current']}. Response tail: {(response.content or '')[-300:]!r}")
+                if monitor_logger :
+                    monitor_logger.emit("page_classify_agent", "Warning", doc_url=state["url_current"],
+                                         message="unparseable verdict (defaulted to IRRELEVANT)")
         except Exception as e :
             verdict_match = None
             logger.warning(f"VERDICT PARSE FAILED (defaulted to IRRELEVANT): {state['url_current']}, error={e}")
+            if monitor_logger :
+                monitor_logger.emit("page_classify_agent", "Warning", doc_url=state["url_current"],
+                                     message=f"verdict parse failed: {e}")
 
         if verdict == "STORY" :  # STORY  --  save it at hdd
             save_dir = os.path.join(state["html_folder_name"], state["date_str"])
@@ -717,8 +736,13 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
                 # eligible for a future run) and the driver loop aborts the
                 # crawl with error code 2.
                 logger.error(f"PUBLISH FAILED - CRITICAL. Aborting crawl: url={state['url_current']}, file={file_path}")
+                if monitor_logger :
+                    monitor_logger.emit("rabbit_out", "Failure", doc_url=state["url_current"],
+                                         message=f"publish failed for {file_path}")
                 state["browser_state"][0] = ""
                 raise CrawlerPublishError(f"publish_json failed for url={state['url_current']}, file={file_path}")
+            if monitor_logger :
+                monitor_logger.emit("rabbit_out", "OK", doc_url=state["url_current"])
             logger.info(f"STORY page. Published to RabbitMQ (publish_status={rabbit_res}): url={state['url_current']}, file={file_path}")
             state["pages_saved"][0] += 1
             # Store visited URL in RedisDB
@@ -865,6 +889,11 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
     if debug_mode :
         logger.info("DEBUG MODE. RabbitMQ/Redis clients run readonly: no data is pushed into the real pipelines.")
 
+    # Pipeline monitor: probe the local monitor server once at start - the
+    # stage events are reported to it while it is up and skipped otherwise
+    # (monitor_logger is None when the monitor is unavailable).
+    monitor_logger = MonitorLogger.connect("crawler_agent_yahoo")
+
     # Start MCP server
     async with StealthMCPManager(logger) as mcp_manager :
         mcp_err_code = await mcp_manager.connect()
@@ -921,7 +950,7 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
                                                                      llm_base_context_len=(LLM_BASE_CONTEXT_LEN - LLM_MAX_OUTPUT_TOKENS - 1024 * 4),
                                                                      llm_base=llm_base,
                                                                      deepness_max=deepness_max, pages_max=pages_max, retries_max=retries_max,
-                                                                     html_folder_name=html_folder_name, rabbit_manager=rabbit_manager, redis_manager=redis_manager)
+                                                                     html_folder_name=html_folder_name, rabbit_manager=rabbit_manager, redis_manager=redis_manager, monitor_logger=monitor_logger)
 
     return agentic_error_code
 
