@@ -1,0 +1,88 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        USERNAME: "${USERNAME}"
+        USER_ID: "${USER_ID}"
+        GROUP_ID: "${GROUP_ID}"
+    entrypoint: ["/lib/systemd/systemd"]
+    container_name: app
+    hostname: app
+    restart: unless-stopped
+    privileged: true
+    environment:
+      container: docker
+      SYSTEMD_LOG_TARGET: console
+      USERNAME: "${USERNAME}"
+      SSH_PASSWORD: "${SSH_PASSWORD}"
+      GROUP_ID: "${GROUP_ID}"
+      PASSWORD: "${SSH_PASSWORD}"
+    devices:
+      - /dev/dri:/dev/dri
+    ports:
+      - "2222:22"
+      - "8080:8080"
+      - "5900:5900"
+      - "6080:6080"
+    depends_on:
+      - postgres
+      - redis
+      - rabbitmq
+    networks:
+      - ai-net
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    volumes:
+      - ../../app:/app
+      - ../../storage:/storage
+      - ../../chromium-profile:/chromium-profile
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgre_db
+      POSTGRES_USER: "${USERNAME}"
+      POSTGRES_PASSWORD: "${SSH_PASSWORD}"
+    ports:
+      - "5432:5432"
+    volumes:
+      - ../../postgres-data:/var/lib/postgresql/data
+    networks:
+      - ai-net
+
+  redis:
+    image: redis:7
+    container_name: redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - ../../redis-data:/data
+    networks:
+      - ai-net
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: "${USERNAME}"
+      RABBITMQ_DEFAULT_PASS: "${SSH_PASSWORD}"
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - ../../rabbitmq-data:/var/lib/rabbitmq
+    networks:
+      - ai-net
+
+networks:
+  ai-net:
+    driver: bridge
