@@ -81,8 +81,10 @@ sleep 2
 
 x11vnc -display :1 -forever -shared -nopw -listen 0.0.0.0 &
 
-websockify --web=/usr/share/novnc 6080 localhost:5900 &
+su - ${USERNAME} -c "websockify --web=/usr/share/novnc 6080 localhost:5900 " &
 
 su - ${USERNAME} -c "code-server --bind-addr 0.0.0.0:8080 --auth password /workspace " &
+
+su - ${USERNAME} -c "cd /app && MONITOR_HOST=0.0.0.0 nohup python3 src/monitor_server.py >> /tmp/monitor.log 2>&1" &
 
 tail -f /dev/null

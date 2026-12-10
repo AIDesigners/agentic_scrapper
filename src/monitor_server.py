@@ -1,26 +1,35 @@
 """
 Lightweight streaming pipeline monitor.
 
-A standalone single-process (FastAPI + Uvicorn) service that accepts
-document-processing stage events from the local pipeline agents
-(crawler_agent_yahoo / scrapper_agent / rolling_ingester), aggregates
-them in memory over a strict 7-day sliding window, and serves a live
-web dashboard with throughput charts and error/warning logs.
+A standalone single-process (FastAPI + Uvicorn) service that consumes
+the pipeline agents' terminal document events from the broker's
+monitor_json_queue (one per document: the crawler's per-story outcome +
+the per-run summary, the scrapper's extraction outcome, the ingester's
+indexing outcome), aggregates them in memory over a strict 7-day
+sliding window, and serves a live web dashboard with throughput charts,
+a failure-by-stage breakdown and the recent crawler run reports.
+
+The agents' publish path is the broker itself (each role user has write
+access to the queue - see docker/init_rabbitmq.sh), so a down monitor
+never matters to the agents: the queue buffers and the consumer catches
+up. The monitor consumes and acknowledges every event as the dedicated
+read-only "${USERNAME}_monitor" user (credentials composed by
+app_conf.read_app_credentials(service="monitor")).
 
 The module doubles as the agents' monitor client: MonitorLogger (the
-lightweight fire-and-forget event emitter) is importable from here
-cheaply - the web stack (fastapi / matplotlib / numpy / uvicorn) is
-imported lazily, only when the server actually runs or renders a
-chart.
+lightweight fire-and-forget event publisher, bound to the agent's own
+connected RabbitMQClient) is importable from here cheaply - the web
+stack (fastapi / matplotlib / numpy / uvicorn) is imported lazily, only
+when the server actually runs or renders a chart.
 
 In-memory model:
-  * stage_buckets - hourly stage-event counters, per channel and status
-      (plus the score sums that back the trend chart), keyed
-      by the hour epoch.
-  * doc_buckets   - hourly DOCUMENT-level counters: a document's final
-      classification is the WORST status across its stages
-      (Failure > Warning > OK); the open documents (open_docs) close
-      after DOC_CLOSE_GRACE_S of no new stage event.
+  * doc_buckets   - hourly DOCUMENT-level counters per channel and status
+      (plus the score sums that back the trend chart and the per-
+      fail_stage Failure breakdown), keyed by the hour epoch. A
+      document's terminal status is known on arrival (one event per
+      document), so there is no open-document grace period.
+  * recent_runs   - the crawler's run_summary events (the per-run report
+      of the periodically-relaunched batch agent).
   * the eviction priority queue - a heapq of hour epochs (lazy
       deletion) over the bucket dicts: hours older than
       RETENTION_SECONDS are popped and dropped (O(log n) per hour,
@@ -31,30 +40,27 @@ In-memory model:
 Endpoints:
   GET  /                          the live dashboard (KPI cards, the
                                   server-rendered matplotlib PNG charts,
-                                  the recent-issues table)
-  GET  /api/stats                 the JSON stats: 168 gap-filled hours at
-                                  BOTH levels (docs / stages) + summary
-                                  + recent_issues + meta
-  GET  /api/chart_docs.png        documents per hour (final classification)
-  GET  /api/chart_stages.png      stage events per hour
+                                  the failure-by-stage table, the recent
+                                  crawler runs, the recent-issues table)
+  GET  /api/stats                 the JSON stats: 168 gap-filled hours
+                                  (documents level) + summary +
+                                  fail_stages_24h + runs + recent_issues
+                                  + meta
+  GET  /api/chart_docs.png        documents per hour (terminal outcome)
   GET  /api/chart_trends.png      per-hour avg score (ppl per word)
-                                  (all three take ?hours=24|168)
-  POST /stream                    a persistent chunked NDJSON ingest
-                                  stream (one per agent process;
-                                  malformed lines are counted and never
-                                  drop the stream)
-  POST /event                     single-event fallback
+                                  (both take ?hours=24|168)
   GET  /healthz
 
-Zero external storage: the state (including the still-open documents)
-is atomically snapshotted to state_snapshot.json every 5 minutes and on
-SIGINT/SIGTERM (write .tmp + os.replace), and reloaded at startup with
-the expired hours filtered.
+Zero external storage: the state is atomically snapshotted to
+state_snapshot.json every 5 minutes and on SIGINT/SIGTERM (write .tmp +
+os.replace), and reloaded at startup with the expired hours filtered
+(an old pre-migration snapshot is tolerated best-effort).
 
 Bind: 127.0.0.1:8009 by default (MONITOR_HOST / MONITOR_PORT
-env-overridable). The port map of the local pipeline is: 8000 = the
-base LLM, 8001 = the jina-v3 embedding servitor, 8002 = the perplexity
-servitor - all on ifo4 - so the monitor keeps its own free port.
+env-overridable; the docker/start.sh daemon launch binds 0.0.0.0). The
+port map of the local pipeline is: 8000 = the base LLM, 8001 = the
+jina-v3 embedding servitor, 8002 = the perplexity servitor - all on
+ifo4 - so the monitor keeps its own free port.
 """
 
 import asyncio
@@ -68,7 +74,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 
-import httpx
+from rabbit_driver import MONITOR_JSON_QUEUE
 
 logger = logging.getLogger("monitor_server")
 logger.propagate = False
@@ -85,6 +91,13 @@ logger.addHandler(_console_handler)
 
 MONITOR_HOST = os.environ.get("MONITOR_HOST", "127.0.0.1")
 MONITOR_PORT = int(os.environ.get("MONITOR_PORT", "8009"))
+# The broker connection of the queue consumer (the agents' events arrive
+# over the broker's monitor_json_queue, not over HTTP).
+MONITOR_RABBIT_HOST = os.environ.get("MONITOR_RABBIT_HOST", "rabbitmq")
+MONITOR_RABBIT_PORT = int(os.environ.get("MONITOR_RABBIT_PORT", "5672"))
+# The consumer's broker-reconnect period and the empty-queue idle sleep.
+CONSUME_RETRY_S = 5.0
+CONSUME_IDLE_SLEEP_S = 1.0
 # The retention window of the sliding window (7 days).
 RETENTION_SECONDS = 7 * 24 * 3600
 HOUR_SECONDS = 3600
@@ -98,10 +111,9 @@ SNAPSHOT_INTERVAL_S = float(os.environ.get("MONITOR_SNAPSHOT_INTERVAL", "300"))
 SNAPSHOT_PATH = os.environ.get(
     "MONITOR_SNAPSHOT",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "state_snapshot.json"))
-# A document (channel + doc_url) with no new stage event for this long
-# is CLOSED: its worst-of-stage status lands in the doc bucket of the
-# hour of its last stage event.
-DOC_CLOSE_GRACE_S = float(os.environ.get("DOC_CLOSE_GRACE", "1800"))
+# The recent crawler run summaries ring length (the crawler is the
+# periodically-relaunched batch agent; its run_summary events land here).
+RUNS_MAXLEN = 50
 # The recent-issues ring buffer length (per channel).
 ISSUES_MAXLEN = 200
 # The chart cache TTL (a re-render is due after this, or on new data).
@@ -111,7 +123,6 @@ VIEWER_WINDOW_S = 120.0
 
 WORKER_TYPES = ("crawler_agent_yahoo", "scrapper_agent", "rolling_ingester")
 STATUSES = ("OK", "Warning", "Failure")
-SEVERITY = {"OK": 0, "Warning": 1, "Failure": 2}
 # The legacy int status encoding of the spec's payload variant
 # (+1 success / -1 warning / 0 failure).
 LEGACY_VALUE_STATUS = {1: "OK", -1: "Warning", 0: "Failure"}
@@ -121,82 +132,86 @@ LEGACY_VALUE_STATUS = {1: "OK", -1: "Warning", 0: "Failure"}
 # The agents import ONLY this part of the module (`from monitor_server
 # import MonitorLogger`): the web stack (fastapi / matplotlib / numpy /
 # uvicorn) is imported lazily (create_app / the chart renderers /
-# __main__), so importing this module is cheap - stdlib + httpx only,
-# no port binding.
+# __main__), so importing this module is cheap - stdlib + the rabbit
+# driver's queue constant only, no port binding.
 #
-# Each agent process probes the monitor server once at start
-# (MonitorLogger.connect): a live /healthz returns a MonitorLogger bound
-# to the agent's worker_type, a dead / unreachable monitor comes back as
-# None and the agent simply skips the stage events (the guarded emit
-# sites are safe no-ops). While the logger is alive, emit() is one
-# fire-and-forget POST /event per stage event (loopback HTTP - the "fast
-# IPC" of the local pipeline, ~1 ms). Every network error is swallowed:
-# monitoring never blocks, fails or slows the agent.
-
-# The monitor URL (from the host / port above - the agents' probe target).
-MONITOR_URL = f"http://{MONITOR_HOST}:{MONITOR_PORT}"
-# The startup probe timeout (connect(): a dead monitor must not delay
-# the agent's start).
-CONNECT_TIMEOUT_S = 1.0
-# The per-event report timeout (emit(): one loopback POST, ~1 ms).
-POST_TIMEOUT_S = 1.0
-
+# Each agent process binds the logger to its OWN connected RabbitMQClient
+# (MonitorLogger.connect, after the client's connect()): a connected
+# client returns a MonitorLogger bound to the agent's worker_type, an
+# unconnected one comes back as None and the agent simply skips the
+# events (the guarded emit sites are safe no-ops). While the logger is
+# alive, emit() is one fire-and-forget publish of the event to the
+# broker's monitor_json_queue (every role user has write access to it -
+# see docker/init_rabbitmq.sh). There is no liveness probe: a down
+# monitor no longer matters to the agents - the queue buffers. Every
+# publish error is swallowed: monitoring never blocks, fails or slows
+# the agent. In DEBUG (readonly) mode the agent's client buffers the
+# event in memory (the real queue is never touched) - the driver's
+# non-destructive semantics apply.
 
 class MonitorLogger:
     """
-    A fire-and-forget monitor-event emitter bound to one worker_type.
+    A fire-and-forget monitor-event publisher bound to one worker_type
+    and the agent's own RabbitMQClient.
 
-    Usage (in an agent's bootstrap run function):
-        monitor_logger = MonitorLogger.connect("scrapper_agent")
+    Usage (in an agent's bootstrap run function, AFTER the RabbitMQ
+    client is connected):
+        monitor_logger = MonitorLogger.connect("scrapper_agent", rabbit_manager)
+        ...
         if monitor_logger :
-            monitor_logger.emit("harness", "OK", doc_url=path)
+            await monitor_logger.emit("document", "OK", doc_url=..., score=...)
 
-    connect() returns None when the monitor server is unavailable (the
-    emits are skipped). emit() never raises: monitoring must not
-    affect the agent.
+    connect() returns None when the client is not connected (the emits
+    are skipped). emit() never raises: monitoring must not affect the
+    agent.
     """
 
-    def __init__(self, worker_type: str, url: str = MONITOR_URL) -> None:
+    def __init__(self, worker_type: str, rabbit_manager) -> None:
         self.worker_type = str(worker_type)
-        self.url = url.rstrip("/")
+        self.rabbit_manager = rabbit_manager
 
     @classmethod
-    def connect(cls, worker_type: str, url: str = MONITOR_URL) -> "MonitorLogger | None":
+    def connect(cls, worker_type: str, rabbit_manager) -> "MonitorLogger | None":
         """
-        Probe the monitor server once at the agent's start: a live
-        /healthz returns the logger, a dead / unreachable monitor
-        comes back as None (the emits are skipped).
+        Bind the logger to the agent's RabbitMQClient: a connected
+        client returns the logger, an unconnected one (or None) comes
+        back as None (the emits are skipped). No liveness probe: the
+        queue buffers while the monitor is down.
         """
-        try:
-            httpx.get(f"{url}/healthz", timeout=CONNECT_TIMEOUT_S)
-        except Exception as e:
-            logger.info(f"Monitor server unavailable at {url} ({e.__class__.__name__}); "
-                        f"the stage events will be skipped")
+        if rabbit_manager is None or not getattr(rabbit_manager, "connected", False):
+            logger.info(f"MonitorLogger unavailable for {worker_type} (the RabbitMQ client "
+                        f"is not connected); the document events will be skipped")
             return None
-        return cls(worker_type, url=url)
+        return cls(worker_type, rabbit_manager=rabbit_manager)
 
-    def emit(self, stage: str, status: str, doc_url: str,
-             score: float | None = None, message: str | None = None) -> None:
+    async def emit(self, stage: str, status: str, doc_url: str,
+                   score: float | None = None, message: str | None = None,
+                   fields: dict | None = None) -> None:
         """
-        Report one stage event to the monitor (fire-and-forget).
-          stage   - the stage name (web_access / harness / ingest / ...).
+        Publish one event to the monitor queue (fire-and-forget).
+          stage   - "document" (one terminal event per document) or
+                    "run_summary" (the crawler's per-run report).
           status  - "OK" | "Warning" | "Failure".
-          doc_url - the document key (web url / raw file path / story path).
+          doc_url - the document key (the web url).
           score   - optional float (the scrapper's ppl_per_word).
           message - optional short context (truncated to 500 chars).
+          fields  - optional extra payload fields (the run summary).
         Never raises: monitoring must not affect the agent (a failed
-        POST is dropped silently).
+        publish is dropped silently).
         """
         try:
             event = {"worker_type": self.worker_type,
                      "stage": str(stage),
                      "status": str(status),
-                     "doc_url": str(doc_url)}
+                     "doc_url": str(doc_url),
+                     "timestamp": time.time()}
             if score is not None:
                 event["score"] = float(score)
             if message:
                 event["message"] = str(message)[:500]
-            httpx.post(f"{self.url}/event", json=event, timeout=POST_TIMEOUT_S)
+            if fields:
+                event.update(fields)
+            await self.rabbit_manager.publish_json(event, queue_name=MONITOR_JSON_QUEUE)
         except Exception:
             # The monitoring client must never break the agent.
             pass
@@ -208,13 +223,12 @@ class MonitorState:
     """All the in-memory aggregates (touched only from the event loop)."""
 
     def __init__(self) -> None:
-        self.stage_buckets: dict = {}    # hour -> {channel: stage bucket}
         self.doc_buckets: dict = {}      # hour -> {channel: doc bucket}
-        self.open_docs: dict = {}        # "channel|doc_url" -> open doc
         self.hour_heap: list = []        # the eviction priority queue
         self.recent_issues = {c: deque(maxlen=ISSUES_MAXLEN) for c in WORKER_TYPES}
+        self.recent_runs: deque = deque(maxlen=RUNS_MAXLEN)
         self.events_total = 0
-        self.docs_closed = 0
+        self.docs_ingested = 0
         self.parse_errors = 0
         self.rejected = 0
 
@@ -226,13 +240,10 @@ _chart_cache = {24: {"png": None, "rendered_at": 0.0, "events": -1, "docs": -1},
                 168: {"png": None, "rendered_at": 0.0, "events": -1, "docs": -1}}
 
 
-def _new_stage_bucket() -> dict:
-    return {"OK": 0, "Warning": 0, "Failure": 0,
-            "score_sum": 0.0, "score_n": 0}
-
-
 def _new_doc_bucket() -> dict:
-    return {"OK": 0, "Warning": 0, "Failure": 0}
+    return {"OK": 0, "Warning": 0, "Failure": 0,
+            "score_sum": 0.0, "score_n": 0,
+            "fail_stages": {}}
 
 
 def evict(now: float | None = None) -> None:
@@ -242,7 +253,6 @@ def evict(now: float | None = None) -> None:
     cutoff = int((now - RETENTION_SECONDS) // HOUR_SECONDS)
     while STATE.hour_heap and STATE.hour_heap[0] < cutoff:
         hour = heapq.heappop(STATE.hour_heap)
-        STATE.stage_buckets.pop(hour, None)
         STATE.doc_buckets.pop(hour, None)
 
 
@@ -260,8 +270,16 @@ def ingest_event(raw: dict, now: float) -> tuple[bool, str]:
     """
     Validate + aggregate one event dict (the canonical payload:
     worker_type / stage / status / doc_url / timestamp? / score? /
-    message?; the legacy "service_name" + the int
-    "value" variants are accepted too). Returns (ok, reason).
+    message? / fail_stage? + the run_summary extras; the legacy
+    "service_name" + the int "value" variants are accepted too).
+    stage=document    -> the hourly doc bucket (the terminal outcome of
+                         one document: counted immediately, no grace
+                         period - the status is final on arrival).
+    stage=run_summary -> the recent_runs ring (the crawler's per-run
+                         report; NOT counted as a document).
+    Any other stage is rejected (the monitor aggregates document-level
+    events only - the HTTP stage-event channel is retired). Returns
+    (ok, reason).
     """
     worker = raw.get("worker_type") or raw.get("service_name")
     if worker not in WORKER_TYPES:
@@ -287,32 +305,56 @@ def ingest_event(raw: dict, now: float) -> tuple[bool, str]:
     score = _to_float(raw.get("score"))
     message = str(raw.get("message") or "")[:500]
 
-    # The stage-level aggregation (per hour, per channel, per status).
+    # The crawler's per-run report: a rolling ring, not a document.
+    if stage == "run_summary":
+        STATE.events_total += 1
+        run = {"ts": ts,
+               "time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts)),
+               "worker_type": worker,
+               "status": status,
+               "root_url": doc_url,
+               "message": message}
+        for key in ("start_ts", "end_ts", "duration_s", "retrieved",
+                    "browser_failed", "llm_failed", "discarded",
+                    "published", "skipped_visited", "error_code"):
+            if key in raw:
+                run[key] = raw[key]
+        STATE.recent_runs.append(run)
+        if status != "OK":
+            STATE.recent_issues[worker].append({
+                "ts": ts,
+                "time": run["time"],
+                "worker_type": worker,
+                "doc_url": doc_url,
+                "stage": stage,
+                "status": status,
+                "score": None,
+                "message": message or f"crawl finished with error code {raw.get('error_code', '?')}"})
+        return True, "ok"
+
+    if stage != "document":
+        return False, f"unknown stage: {stage!r} (document / run_summary only)"
+
+    # The document-level aggregation (per hour, per channel, per status).
     hour = int(ts // HOUR_SECONDS)
-    channels = STATE.stage_buckets.get(hour)
+    channels = STATE.doc_buckets.get(hour)
     if channels is None:
-        channels = STATE.stage_buckets[hour] = {}
+        channels = STATE.doc_buckets[hour] = {}
         heapq.heappush(STATE.hour_heap, hour)
     bucket = channels.get(worker)
     if bucket is None:
-        bucket = channels[worker] = _new_stage_bucket()
+        bucket = channels[worker] = _new_doc_bucket()
     bucket[status] += 1
     if score is not None:
         bucket["score_sum"] += score
         bucket["score_n"] += 1
+    # The failure breakdown by pipeline part (the dashboard's answer to
+    # 'how many failures come from the harness part').
+    if status == "Failure":
+        fail_stage = str(raw.get("fail_stage") or "unknown").strip() or "unknown"
+        bucket["fail_stages"][fail_stage] = bucket["fail_stages"].get(fail_stage, 0) + 1
     STATE.events_total += 1
-
-    # The document-level tracking (the worst status across the stages).
-    key = f"{worker}|{doc_url}"
-    doc = STATE.open_docs.get(key)
-    if doc is None:
-        STATE.open_docs[key] = {"channel": worker, "doc_url": doc_url,
-                                "status": status, "last_ts": ts, "events": 1}
-    else:
-        doc["events"] += 1
-        doc["last_ts"] = max(doc["last_ts"], ts)
-        if SEVERITY[status] > SEVERITY[doc["status"]]:
-            doc["status"] = status
+    STATE.docs_ingested += 1
 
     # The recent-issues ring buffer (warnings / failures only).
     if status != "OK":
@@ -328,27 +370,6 @@ def ingest_event(raw: dict, now: float) -> tuple[bool, str]:
     return True, "ok"
 
 
-def close_due_docs(now: float | None = None) -> None:
-    """Close every open document past its inactivity grace: its
-    worst-of-stage status lands in the doc bucket of the hour of its
-    LAST stage event."""
-    now = time.time() if now is None else now
-    due = [key for key, doc in STATE.open_docs.items()
-           if now - doc["last_ts"] >= DOC_CLOSE_GRACE_S]
-    for key in due:
-        doc = STATE.open_docs.pop(key)
-        hour = int(doc["last_ts"] // HOUR_SECONDS)
-        channels = STATE.doc_buckets.get(hour)
-        if channels is None:
-            channels = STATE.doc_buckets[hour] = {}
-            heapq.heappush(STATE.hour_heap, hour)
-        bucket = channels.get(doc["channel"])
-        if bucket is None:
-            bucket = channels[doc["channel"]] = _new_doc_bucket()
-        bucket[doc["status"]] += 1
-        STATE.docs_closed += 1
-
-
 def issues_list(limit: int = ISSUES_MAXLEN) -> list:
     issues = []
     for c in WORKER_TYPES:
@@ -358,26 +379,35 @@ def issues_list(limit: int = ISSUES_MAXLEN) -> list:
 
 
 def compute_arrays(n_hours: int) -> dict:
-    """The gap-filled per-hour series (both levels + the trends) for the
-    last n_hours hours."""
+    """The gap-filled per-hour series (the documents level + the score
+    trend) for the last n_hours hours."""
     now = time.time()
     last_hour = int(now // HOUR_SECONDS)
     hours = [last_hour - (n_hours - 1 - i) for i in range(n_hours)]
     labels = [time.strftime("%m-%d %H:%M", time.gmtime(h * HOUR_SECONDS)) for h in hours]
     docs = {s: [] for s in STATUSES}
-    stages = {s: [] for s in STATUSES}
     avg_score = []
     for hour in hours:
-        channels = STATE.stage_buckets.get(hour, {})
-        doc_channels = STATE.doc_buckets.get(hour, {})
+        channels = STATE.doc_buckets.get(hour, {})
         for s in STATUSES:
-            stages[s].append(sum(channels.get(c, {}).get(s, 0) for c in WORKER_TYPES))
-            docs[s].append(sum(doc_channels.get(c, {}).get(s, 0) for c in WORKER_TYPES))
+            docs[s].append(sum(channels.get(c, {}).get(s, 0) for c in WORKER_TYPES))
         score_sum = sum(channels.get(c, {}).get("score_sum", 0.0) for c in WORKER_TYPES)
         score_n = sum(channels.get(c, {}).get("score_n", 0) for c in WORKER_TYPES)
         avg_score.append(round(score_sum / score_n, 3) if score_n else None)
-    return {"labels": labels, "docs": docs, "stages": stages,
-            "avg_score": avg_score}
+    return {"labels": labels, "docs": docs, "avg_score": avg_score}
+
+
+def fail_stages_breakdown(n_hours: int) -> dict:
+    """The per-fail_stage Failure counts of the last n_hours hours (the
+    dashboard's answer to 'how many failures come from which part')."""
+    now = time.time()
+    last_hour = int(now // HOUR_SECONDS)
+    total: dict = {}
+    for h in range(last_hour - (n_hours - 1), last_hour + 1):
+        for c in WORKER_TYPES:
+            for fail_stage, n in STATE.doc_buckets.get(h, {}).get(c, {}).get("fail_stages", {}).items():
+                total[fail_stage] = total.get(fail_stage, 0) + n
+    return total
 
 
 # --- Charts (matplotlib, server-rendered) ---------------------------------------
@@ -438,26 +468,24 @@ def _render_trends_chart(avg_score: list, labels: list) -> bytes:
 
 
 def render_charts(n_hours: int) -> dict:
-    """Render (or serve from the cache) the three PNG charts of the
+    """Render (or serve from the cache) the two PNG charts of the
     requested range; stale after CHART_TTL_S or on any new data."""
     entry = _chart_cache[n_hours]
     now = time.time()
     if (entry["png"] is not None
             and now - entry["rendered_at"] < CHART_TTL_S
             and entry["events"] == STATE.events_total
-            and entry["docs"] == STATE.docs_closed):
+            and entry["docs"] == STATE.docs_ingested):
         return entry["png"]
     data = compute_arrays(n_hours)
     entry["png"] = {
-        "docs": _render_stack_chart("Documents per hour - final classification (worst stage)",
+        "docs": _render_stack_chart("Documents per hour (terminal outcome)",
                                     data["docs"], data["labels"]),
-        "stages": _render_stack_chart("Stage events per hour",
-                                      data["stages"], data["labels"]),
         "trends": _render_trends_chart(data["avg_score"], data["labels"]),
     }
     entry["rendered_at"] = now
     entry["events"] = STATE.events_total
-    entry["docs"] = STATE.docs_closed
+    entry["docs"] = STATE.docs_ingested
     return entry["png"]
 
 
@@ -468,13 +496,11 @@ def save_snapshot() -> None:
     cutoff = int((now - RETENTION_SECONDS) // HOUR_SECONDS)
     data = {
         "saved_at": now,
-        "stage_buckets": {str(h): b for h, b in STATE.stage_buckets.items() if h >= cutoff},
         "doc_buckets": {str(h): b for h, b in STATE.doc_buckets.items() if h >= cutoff},
-        "open_docs": {k: d for k, d in STATE.open_docs.items()
-                      if now - float(d.get("last_ts", 0)) < DOC_CLOSE_GRACE_S * 2},
         "recent_issues": {c: list(STATE.recent_issues[c]) for c in WORKER_TYPES},
+        "recent_runs": list(STATE.recent_runs),
         "counters": {"events_total": STATE.events_total,
-                     "docs_closed": STATE.docs_closed,
+                     "docs_ingested": STATE.docs_ingested,
                      "parse_errors": STATE.parse_errors,
                      "rejected": STATE.rejected},
     }
@@ -498,29 +524,29 @@ def load_snapshot() -> None:
         return
     now = time.time()
     cutoff = int((now - RETENTION_SECONDS) // HOUR_SECONDS)
-    for map_name in ("stage_buckets", "doc_buckets"):
-        for h_str, channels in data.get(map_name, {}).items():
-            try:
-                hour = int(h_str)
-            except (TypeError, ValueError):
-                continue
-            if hour >= cutoff:
-                getattr(STATE, map_name)[hour] = channels
-                heapq.heappush(STATE.hour_heap, hour)
-    for key, doc in data.get("open_docs", {}).items():
-        if isinstance(doc, dict) and now - float(doc.get("last_ts", 0)) < DOC_CLOSE_GRACE_S * 2:
-            STATE.open_docs[key] = doc
+    # An old pre-migration snapshot is tolerated best-effort: only the
+    # doc_buckets survive (the old shape's stage_buckets / open_docs
+    # sections are dropped).
+    for h_str, channels in data.get("doc_buckets", {}).items():
+        try:
+            hour = int(h_str)
+        except (TypeError, ValueError):
+            continue
+        if hour >= cutoff:
+            STATE.doc_buckets[hour] = channels
+            heapq.heappush(STATE.hour_heap, hour)
     for c in WORKER_TYPES:
         for entry in data.get("recent_issues", {}).get(c, []):
             STATE.recent_issues[c].append(entry)
+    for entry in data.get("recent_runs", []):
+        STATE.recent_runs.append(entry)
     counters = data.get("counters", {})
     STATE.events_total = int(counters.get("events_total", 0))
-    STATE.docs_closed = int(counters.get("docs_closed", 0))
+    STATE.docs_ingested = int(counters.get("docs_ingested", counters.get("docs_closed", 0)))
     STATE.parse_errors = int(counters.get("parse_errors", 0))
     STATE.rejected = int(counters.get("rejected", 0))
-    logger.info(f"Snapshot loaded: {len(STATE.stage_buckets)} stage hour(s), "
-                f"{len(STATE.doc_buckets)} doc hour(s), {len(STATE.open_docs)} open doc(s), "
-                f"{STATE.events_total} event(s) so far")
+    logger.info(f"Snapshot loaded: {len(STATE.doc_buckets)} doc hour(s), "
+                f"{len(STATE.recent_runs)} crawler run(s), {STATE.events_total} event(s) so far")
 
 
 # --- The dashboard -----------------------------------------------------------------
@@ -541,7 +567,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
   .toggle button { margin-right: 6px; padding: 4px 12px; cursor: pointer; }
   .toggle button.active { background: #1565c0; color: #fff; border-color: #1565c0; }
   img { max-width: 100%; background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; margin: 8px 0; }
-  table { border-collapse: collapse; width: 100%; background: #fff; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; background: #fff; font-size: 12px; margin-bottom: 20px; }
   th, td { border: 1px solid #e0e0e0; padding: 4px 8px; text-align: left; }
   th { background: #f5f5f5; }
   .OK { color: #2e7d32; font-weight: 600; }
@@ -563,8 +589,18 @@ HTML_DASHBOARD = """<!DOCTYPE html>
   <button id="btn168" onclick="setRange(168)">Last 7d</button>
 </div>
 <img id="img_docs" alt="documents per hour">
-<img id="img_stages" alt="stage events per hour">
 <img id="img_trends" alt="trends">
+<h2>Failures by stage (24h)</h2>
+<table>
+  <tr><th>fail_stage</th><th>failures</th></tr>
+  <tbody id="failstages"></tbody>
+</table>
+<h2>Recent crawler runs</h2>
+<table>
+  <tr><th>time</th><th>status</th><th>root url</th><th>duration</th><th>retrieved</th>
+      <th>browser failed</th><th>llm failed</th><th>discarded</th><th>published</th><th>skipped</th></tr>
+  <tbody id="runs"></tbody>
+</table>
 <h2>Recent issues</h2>
 <table>
   <tr><th>time</th><th>channel</th><th>stage</th><th>status</th><th>doc_url</th>
@@ -581,9 +617,13 @@ function setRange(r) {
 }
 function refreshImages() {
   const t = Date.now();
-  for (const name of ['docs', 'stages', 'trends']) {
+  for (const name of ['docs', 'trends']) {
     document.getElementById('img_' + name).src = `/api/chart_${name}.png?hours=${range}&t=${t}`;
   }
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g,
+    c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 }
 async function refresh() {
   try {
@@ -594,11 +634,22 @@ async function refresh() {
     document.getElementById('warnrate').textContent = (100 * d.summary.doc_warning_rate_24h).toFixed(2) + '%';
     document.getElementById('avgscore').textContent =
       d.summary.avg_score_24h == null ? '-' : d.summary.avg_score_24h;
-    const rows = d.recent_issues.slice(0, 100).map(e =>
-      `<tr><td>${e.time}</td><td>${e.worker_type}</td><td>${e.stage}</td>` +
-      `<td class="${e.status}">${e.status}</td><td>${e.doc_url}</td>` +
-      `<td>${e.score == null ? '' : e.score}</td>` +
-      `<td>${e.message || ''}</td></tr>`).join('');
+    const fs = Object.entries(d.fail_stages_24h || {});
+    document.getElementById('failstages').innerHTML = fs.length
+      ? fs.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`).join('')
+      : '<tr><td colspan="2">none</td></tr>';
+    const runs = (d.runs || []).map(r =>
+      `<tr><td>${esc(r.time)}</td><td class="${r.status}">${esc(r.status)}</td><td>${esc(r.root_url)}</td>` +
+      `<td>${r.duration_s == null ? '' : Math.round(r.duration_s) + 's'}</td>` +
+      `<td>${r.retrieved == null ? '' : r.retrieved}</td><td>${r.browser_failed == null ? '' : r.browser_failed}</td>` +
+      `<td>${r.llm_failed == null ? '' : r.llm_failed}</td><td>${r.discarded == null ? '' : r.discarded}</td>` +
+      `<td>${r.published == null ? '' : r.published}</td><td>${r.skipped_visited == null ? '' : r.skipped_visited}</td></tr>`).join('');
+    document.getElementById('runs').innerHTML = runs || '<tr><td colspan="10">no runs reported</td></tr>';
+    const rows = (d.recent_issues || []).slice(0, 100).map(e =>
+      `<tr><td>${esc(e.time)}</td><td>${esc(e.worker_type)}</td><td>${esc(e.stage)}</td>` +
+      `<td class="${e.status}">${esc(e.status)}</td><td>${esc(e.doc_url)}</td>` +
+      `<td>${e.score == null ? '' : esc(e.score)}</td>` +
+      `<td>${esc(e.message || '')}</td></tr>`).join('');
     document.getElementById('issues').innerHTML = rows || '<tr><td colspan="7">none</td></tr>';
     document.getElementById('updated').textContent = 'updated ' + new Date().toLocaleTimeString();
     refreshImages();
@@ -620,44 +671,29 @@ setInterval(refresh, 5000);
 def create_app():
     """Build the FastAPI app (the web-stack imports are local to this
     function so that `import monitor_server` from the agents stays
-    cheap - stdlib + httpx only; the app exists only while the
-    server runs)."""
-    from fastapi import FastAPI, HTTPException, Request
-    from fastapi.responses import HTMLResponse, JSONResponse, Response
+    cheap - stdlib + the rabbit driver only; the app exists only while
+    the server runs). The dashboard's GET endpoints stay HTTP; the
+    ingest path is the broker's monitor_json_queue (the consumer task
+    below)."""
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse, Response
 
     def _png_response(png: bytes) -> Response:
         return Response(content=png, media_type="image/png",
                         headers={"Cache-Control": "no-store"})
 
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        load_snapshot()
-        task = asyncio.create_task(_background_loop())
-        logger.info(f"Monitor started (bind={MONITOR_HOST}:{MONITOR_PORT}, "
-                    f"retention={RETENTION_SECONDS // 3600}h, snapshot={SNAPSHOT_PATH})")
-        yield
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        save_snapshot()
-        logger.info("Monitor stopped (snapshot saved)")
-
-
-    app = FastAPI(title="pipeline monitor", lifespan=lifespan)
-
+    # The queue-consumer state (shared with /healthz and /api/stats).
+    consumer_state = {"state": "down"}
 
     async def _background_loop() -> None:
-        """The 60s tick: the eviction, the chart refresh (only while a viewer
-        was active in the last VIEWER_WINDOW_S), the snapshot-due check."""
+        """The 60s tick: the eviction, the chart refresh (only while a
+        viewer was active in the last VIEWER_WINDOW_S), the snapshot-due
+        check."""
         global _last_snapshot_at
         while True:
             await asyncio.sleep(EVICT_INTERVAL_S)
             now = time.time()
             evict(now)
-            close_due_docs(now)
             if now - _viewer["last"] < VIEWER_WINDOW_S:
                 await asyncio.to_thread(render_charts, 24)
                 await asyncio.to_thread(render_charts, 168)
@@ -665,26 +701,83 @@ def create_app():
                 _last_snapshot_at = now
                 save_snapshot()
 
+    async def _consume_loop(rabbit, cs: dict) -> None:
+        """The queue consumer: connect (retrying until the broker is
+        up), then pull / ingest / acknowledge forever; a dead channel
+        or a failed fetch breaks to the reconnect branch. EVERY event
+        is acknowledged after processing (or after counting a rejected
+        payload - undecodable JSON is acked by the driver itself as a
+        poison message) so the queue always drains and a down monitor
+        merely delays the aggregation, never the agents."""
+        while True:
+            if not rabbit.connected:
+                cs["state"] = "down"
+                await rabbit.connect()
+                if not rabbit.connected:
+                    logger.info(f"Monitor consumer: the broker at {rabbit.host}:{rabbit.port} is "
+                                f"unreachable; retrying every {CONSUME_RETRY_S:g}s")
+                    await asyncio.sleep(CONSUME_RETRY_S)
+                    continue
+            cs["state"] = "up"
+            while rabbit.connected:
+                try:
+                    status, payload = await rabbit.receive_json()
+                except Exception as e:
+                    logger.warning(f"Monitor consumer: receive failed ({e.__class__.__name__}): {e}")
+                    break
+                if status == 1:
+                    try:
+                        now = time.time()
+                        evict(now)
+                        ok, reason = ingest_event(payload, now)
+                        if not ok:
+                            STATE.rejected += 1
+                            logger.debug(f"Monitor event rejected: {reason}")
+                    except Exception as e:
+                        # An aggregation bug must never wedge the queue:
+                        # count it and settle the message anyway.
+                        STATE.parse_errors += 1
+                        logger.error(f"Monitor consumer: ingest crashed ({e.__class__.__name__}): {e}")
+                    await rabbit.ack_pending()
+                elif status == 0:
+                    await asyncio.sleep(CONSUME_IDLE_SLEEP_S)
+                else:
+                    break  # -1: the fetch failed (the driver re-opened the channel if it could)
 
-    def _ingest_line(line: bytes) -> bool:
-        line = line.strip()
-        if not line:
-            return False
-        try:
-            raw = json.loads(line)
-        except Exception:
-            STATE.parse_errors += 1
-            return False
-        if not isinstance(raw, dict):
-            STATE.parse_errors += 1
-            return False
-        now = time.time()
-        evict(now)
-        ok, reason = ingest_event(raw, now)
-        if not ok:
-            STATE.rejected += 1
-            logger.debug(f"Event rejected: {reason}")
-        return ok
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        load_snapshot()
+        # The consumer client: the dedicated read-only "${USERNAME}_monitor"
+        # user (credentials composed from the per-user ~/app.conf base
+        # pair); readonly=False always - the monitor is the queue's
+        # consumer even while the agents run in DEBUG mode (their buffered
+        # events simply never reach the real queue).
+        from app_conf import read_app_credentials
+        from rabbit_driver import RabbitMQClient
+        rabbit_username, rabbit_password = read_app_credentials(service="monitor")
+        rabbit = RabbitMQClient(host=MONITOR_RABBIT_HOST, port=MONITOR_RABBIT_PORT,
+                                receive_queue_name=MONITOR_JSON_QUEUE,
+                                username=rabbit_username, password=rabbit_password,
+                                readonly=False)
+        tasks = [asyncio.create_task(_background_loop()),
+                 asyncio.create_task(_consume_loop(rabbit, consumer_state))]
+        logger.info(f"Monitor started (bind={MONITOR_HOST}:{MONITOR_PORT}, "
+                    f"retention={RETENTION_SECONDS // 3600}h, snapshot={SNAPSHOT_PATH}, "
+                    f"consumer={MONITOR_RABBIT_HOST}:{MONITOR_RABBIT_PORT} / {MONITOR_JSON_QUEUE})")
+        yield
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await rabbit.close()
+        save_snapshot()
+        logger.info("Monitor stopped (snapshot saved)")
+
+
+    app = FastAPI(title="pipeline monitor", lifespan=lifespan)
 
 
     @app.get("/", response_class=HTMLResponse)
@@ -697,56 +790,9 @@ def create_app():
     async def healthz() -> dict:
         return {"ok": True,
                 "events_total": STATE.events_total,
-                "docs_closed": STATE.docs_closed,
-                "open_docs": len(STATE.open_docs),
+                "docs_ingested": STATE.docs_ingested,
+                "consumer": consumer_state["state"],
                 "now": round(time.time(), 3)}
-
-
-    @app.post("/stream")
-    async def post_stream(request: Request) -> JSONResponse:
-        """A persistent chunked NDJSON stream (one per agent process): the
-        lines are parsed and aggregated as they arrive; malformed lines are
-        counted without dropping the stream; the response comes back when
-        the client closes the body."""
-        accepted = 0
-        errors = 0
-        buf = b""
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                if _ingest_line(line):
-                    accepted += 1
-                else:
-                    errors += 1
-        if buf.strip():
-            if _ingest_line(buf):
-                accepted += 1
-            else:
-                errors += 1
-        return JSONResponse({"ok": True, "accepted": accepted, "errors": errors})
-
-
-    @app.post("/event")
-    async def post_event(request: Request):
-        """A single-event fallback (fire-and-forget JSON object)."""
-        try:
-            raw = await request.json()
-        except Exception:
-            STATE.parse_errors += 1
-            raise HTTPException(status_code=400, detail="malformed JSON")
-        if not isinstance(raw, dict):
-            STATE.parse_errors += 1
-            raise HTTPException(status_code=400, detail="not a JSON object")
-        now = time.time()
-        evict(now)
-        ok, reason = ingest_event(raw, now)
-        if ok:
-            return {"ok": True}
-        STATE.rejected += 1
-        return JSONResponse({"ok": False, "reason": reason}, status_code=422)
 
 
     @app.get("/api/stats")
@@ -754,23 +800,20 @@ def create_app():
         now = time.time()
         _viewer["last"] = now
         evict(now)
-        close_due_docs(now)
         data = compute_arrays(STATS_HOURS)
-        docs, stages = data["docs"], data["stages"]
+        docs = data["docs"]
 
         def tail(series: list, n: int) -> int:
             return sum(series[-n:])
 
         docs_24h = tail(docs["OK"], 24) + tail(docs["Warning"], 24) + tail(docs["Failure"], 24)
         docs_1h = tail(docs["OK"], 1) + tail(docs["Warning"], 1) + tail(docs["Failure"], 1)
-        stages_24h = tail(stages["OK"], 24) + tail(stages["Warning"], 24) + tail(stages["Failure"], 24)
-        stages_1h = tail(stages["OK"], 1) + tail(stages["Warning"], 1) + tail(stages["Failure"], 1)
         # The weighted 24h average score (straight from the buckets).
         last_hour = int(now // HOUR_SECONDS)
         score_sum = 0.0
         score_n = 0
         for h in range(last_hour - 23, last_hour + 1):
-            channels = STATE.stage_buckets.get(h, {})
+            channels = STATE.doc_buckets.get(h, {})
             for c in WORKER_TYPES:
                 b = channels.get(c, {})
                 score_sum += b.get("score_sum", 0.0)
@@ -779,27 +822,25 @@ def create_app():
             "now": round(now, 3),
             "timestamps": data["labels"],
             "docs": docs,
-            "stages": stages,
             "avg_score": data["avg_score"],
             "summary": {
                 "docs_1h": docs_1h,
                 "docs_24h": docs_24h,
                 "doc_error_rate_24h": round(tail(docs["Failure"], 24) / docs_24h, 4) if docs_24h else 0.0,
                 "doc_warning_rate_24h": round(tail(docs["Warning"], 24) / docs_24h, 4) if docs_24h else 0.0,
-                "stages_1h": stages_1h,
-                "stages_24h": stages_24h,
-                "current_rate_per_hour": stages_1h,
+                "current_rate_per_hour": docs_1h,
                 "avg_score_24h": round(score_sum / score_n, 3) if score_n else None,
             },
+            "fail_stages_24h": fail_stages_breakdown(24),
             "recent_issues": issues_list(),
+            "runs": list(STATE.recent_runs)[-20:][::-1],
             "meta": {
                 "events_total": STATE.events_total,
-                "docs_closed": STATE.docs_closed,
-                "open_docs": len(STATE.open_docs),
+                "docs_ingested": STATE.docs_ingested,
+                "consumer": consumer_state["state"],
                 "parse_errors": STATE.parse_errors,
                 "rejected": STATE.rejected,
                 "retention_seconds": RETENTION_SECONDS,
-                "doc_close_grace_s": DOC_CLOSE_GRACE_S,
             },
         }
 
@@ -812,13 +853,6 @@ def create_app():
     async def chart_docs(hours: int = 24) -> Response:
         _viewer["last"] = time.time()
         png = (await asyncio.to_thread(render_charts, _validate_hours(hours)))["docs"]
-        return _png_response(png)
-
-
-    @app.get("/api/chart_stages.png")
-    async def chart_stages(hours: int = 24) -> Response:
-        _viewer["last"] = time.time()
-        png = (await asyncio.to_thread(render_charts, _validate_hours(hours)))["stages"]
         return _png_response(png)
 
 

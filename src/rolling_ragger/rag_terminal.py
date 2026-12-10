@@ -19,12 +19,14 @@ import re
 import time
 import asyncio
 import httpx
+import httpx2
 
 # Make the parent 'src' directory importable so that the modules moved there
 # (pg_driver, llm_config, harness_framework) can be imported as top-level
 # modules.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pg_driver import PostgresDBClient
+from app_conf import read_app_credentials
 # The base LLM (the answer generation) and the jina-v3 embedding servitor
 # (the query embedding) endpoints - the shared LLM config module (the
 # endpoints are configured in ONE place).
@@ -596,7 +598,16 @@ async def run_chat() -> int:
     info_window = max(2, console.height // 3 - 5)
     chat_window = max(4, console.height * 2 // 3 - 5)
 
-    async with PostgresDBClient(readonly=True) as pg_client :
+    # The Postgres credentials are composed from the per-user ~/app.conf
+    # base pair and the service name (the compose's dedicated account
+    # ${USERNAME}_postgre / ${SSH_PASSWORD}_postgre, init_postgres.sh);
+    # the legacy trust-auth "postgres" pair is the fallback when the
+    # file is absent. The host is the PG_HOST env knob (the compose
+    # service name in the production container).
+    pg_user, pg_password = read_app_credentials(service="postgre",
+                                                 defaults=("postgres", None))
+    async with PostgresDBClient(readonly=True, host=os.environ.get("PG_HOST", "postgres"),
+                                user=pg_user, password=pg_password) as pg_client :
         if (await pg_client.connect()) != 0 :
             logger.error("Failed to connect Postgres.")
             return 1
@@ -624,7 +635,11 @@ async def run_chat() -> int:
                                     model_name=MODEL_NAME,
                                     temperature=0.1,
                                     max_tokens=MAX_THINKING_TOKENS + RAG_QUERY_MAX_OUTPUT_TOKENS,
-                                    timeout=httpx.Timeout(connect=10.0, read=LLM_READ_TIMEOUT_S,
+                                    # httpx2.Timeout (NOT httpx.Timeout): openai SDK
+                                    # 3.x runs its HTTP layer on the httpx2 fork, which
+                                    # rejects a foreign httpx.Timeout at client
+                                    # construction (TypeError).
+                                    timeout=httpx2.Timeout(connect=10.0, read=LLM_READ_TIMEOUT_S,
                                                           write=300.0, pool=10.0),
                                     max_retries=0,
                                     # chat_template_kwargs (vLLM) go through extra_body: a
