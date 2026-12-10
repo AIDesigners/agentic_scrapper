@@ -20,11 +20,10 @@ head of the queue (reject with requeue), so the queue is never drained. If
 a worker crashes before settling the message, the broker requeues it for
 another worker instead of losing it. Many workers of the same consumer group
 may run in parallel: a busy worker holds its single in-flight message while
-idle workers pick up the next ones, and the long AMQP heartbeat keeps the
-connection alive across slow multi-LLM-call processing (the client keeps
-heartbeating while its event loop runs, so the broker only times out a
-truly frozen worker, whose in-flight message is requeued and the channel is
-re-opened on the next pull). In addition,
+idle workers pick up the next ones. The AMQP heartbeat is configured at the
+broker/docker level (the client no longer tunes it): the broker only times
+out a truly frozen worker, whose in-flight message is requeued and the
+channel is re-opened on the next pull. In addition,
 publish_and_ack_json() settles the in-flight message in the SAME AMQP
 transaction as the publish of the result: the commit makes the output
 message visible and consumes the input atomically, and a failure/crash
@@ -62,6 +61,30 @@ console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
 
+# --- The pipeline's RabbitMQ queues (provisioned by docker/init_rabbitmq.sh) --
+# The broker's init script declares the durable queues below (vhost "/") and
+# a dedicated per-role user with strict read/write scopes:
+#
+#   ${USERNAME}_crawler  - write: crawler_json_queue, monitor_json_queue
+#   ${USERNAME}_scrapper - read:  crawler_json_queue;
+#                          write: scrapper_json_queue, monitor_json_queue
+#   ${USERNAME}_ragger   - read:  scrapper_json_queue;
+#                          write: monitor_json_queue
+#   ${USERNAME}_monitor  - read:  monitor_json_queue
+#
+# The role users' credentials are composed from the per-user app.conf base
+# pair by app_conf.read_app_credentials(service=<role>).
+#
+# ToDo: the pipeline queue names below are hardcoded - move them into
+# ~/app.conf one day (per-user configuration).
+CRAWLER_JSON_QUEUE = "crawler_json_queue"    # crawler -> scrapper: raw-HTML file references
+SCRAPPER_JSON_QUEUE = "scrapper_json_queue"  # scrapper -> ragger: processed stories
+MONITOR_JSON_QUEUE = "monitor_json_queue"    # all agents -> monitor: terminal document events + the crawler run summaries
+# The broker's role-user names (the suffixes of the credentials composed by
+# app_conf.read_app_credentials):
+RABBIT_ROLES = ("crawler", "scrapper", "ragger", "monitor")
+
+
 class RabbitMQClient:
     """
     Unified RabbitMQ client that always connects to a real RabbitMQ server.
@@ -82,12 +105,6 @@ class RabbitMQClient:
     Attributes:
         PREFETCH_COUNT: basic.qos limit - exactly one unacknowledged
                         message per worker (channel) at a time.
-        HEARTBEAT_TIMEOUT: Default AMQP heartbeat (seconds) of the broker
-                        connection (the broker only closes it after 2x this
-                        value of total frame silence; the client keeps
-                        heartbeating during long LLM waits). Overridable per
-                        client with the `heartbeat` constructor parameter.
-        _heartbeat: The resolved heartbeat value used by connect().
         _connected: Whether the client is connected.
         _pending_message: The in-flight message pulled with receive_json(),
                           None when no message is in flight.
@@ -106,20 +123,14 @@ class RabbitMQClient:
     # Exactly one unacknowledged message per worker at a time (basic.qos):
     # a busy worker holds its single in-flight message until it is settled,
     # so the broker hands the next message to another idle worker of the
-    # same consumer group.
+    # same consumer group. The AMQP heartbeat of the broker connection is
+    # configured at the broker/docker level (the client no longer tunes
+    # it): the broker closes the connection only after 2x the negotiated
+    # value of total frame silence, so the window matters only when the
+    # worker is truly frozen (wedged process, network partition): then the
+    # broker requeues the in-flight message and the channel is re-opened on
+    # the next pull (see receive_json()).
     PREFETCH_COUNT = 1
-    # AMQP heartbeat (seconds) of the broker connection. The broker closes
-    # the connection only after 2x this value of TOTAL frame silence; the
-    # client keeps sending heartbeat frames every value/2 as long as its
-    # event loop runs - including while long LLM calls are awaited (the
-    # heartbeat task is a background asyncio task) - so a live worker
-    # survives arbitrarily slow processing no matter how long a single
-    # message takes. The window matters only when the worker is truly frozen
-    # (wedged process, network partition): then the broker requeues the
-    # in-flight message and the channel is re-opened on the next pull (see
-    # receive_json()). The value is tunable per client (constructor
-    # `heartbeat` parameter / RABBIT_HEARTBEAT environment variable).
-    HEARTBEAT_TIMEOUT = 300
     def __init__(
         self,
         host: str = "localhost",
@@ -129,8 +140,7 @@ class RabbitMQClient:
         receive_queue_name: Optional[str] = None,
         username: str = "guest",
         password: str = "guest",
-        readonly: Optional[bool] = None,
-        heartbeat: Optional[int] = None
+        readonly: Optional[bool] = None
     ) -> None:
         """
         Initialize the RabbitMQ client.
@@ -146,21 +156,12 @@ class RabbitMQClient:
                       non-destructive reads, buffered writes). If False, uses
                       full real RabbitMQ semantics. If None, checks the DEBUG
                       environment variable.
-            heartbeat: AMQP heartbeat (seconds) of the broker connection.
-                       The broker closes the connection only after 2x this
-                       value of total frame silence, and the client keeps
-                       sending heartbeats during long LLM waits, so a live
-                       worker is never timed out mid-processing; the window
-                       applies only to a truly frozen worker (its in-flight
-                       message is requeued and the channel is re-opened on
-                       the next pull). None -> HEARTBEAT_TIMEOUT (300).
         """
         # Determine if we should use readonly mode
         if readonly is None:
             import os
             readonly = os.environ.get('DEBUG', '').lower() in ('true', '1', 'yes')
         self.readonly = readonly
-        self._heartbeat = self.HEARTBEAT_TIMEOUT if heartbeat is None else heartbeat
         self._host = host
         self._port = port
         self._vhost = vhost
@@ -215,19 +216,24 @@ class RabbitMQClient:
     def receive_queue_name(self, value: Optional[str]) -> None:
         self._receive_queue_name = value
 
+    @property
+    def connected(self) -> bool:
+        """Whether the client is connected (the public face of _connected:
+        the monitor's healthz / the agents' MonitorLogger guard)."""
+        return self._connected
+
     async def connect(self) -> int:
         """
         Connect to the real RabbitMQ server.
         In readonly mode the same real connection is used, but reads become
         non-destructive (the in-flight message is put back onto the head of
         the queue when settled) and writes are buffered.
-        The connection is opened with the configured heartbeat (self._heartbeat,
-        default HEARTBEAT_TIMEOUT): the broker closes it only after 2x that
-        value of total frame silence, and the client keeps heartbeating while
-        its event loop runs - including during long LLM calls - so normal slow
-        processing never kills the connection; the window applies only to a
-        truly frozen worker (its in-flight message is requeued by the broker
-        and the channel is re-opened on the next pull). The channel is limited to
+        The AMQP heartbeat is configured at the broker/docker level (the
+        client no longer tunes it): the broker closes the connection only
+        after 2x the negotiated heartbeat value of total frame silence, so
+        the window applies only to a truly frozen worker (its in-flight
+        message is requeued by the broker and the channel is re-opened on
+        the next pull). The channel is limited to
         exactly PREFETCH_COUNT unacknowledged message(s), and messages are
         acknowledged only after their processing completes (see
         receive_json(), ack_pending() and requeue_pending()), so a worker
@@ -283,7 +289,6 @@ class RabbitMQClient:
                 virtualhost=self._vhost,
                 login=self._username,
                 password=self._password,
-                heartbeat=self._heartbeat,
             )
             # Open the worker channel and limit it to exactly
             # PREFETCH_COUNT unacknowledged messages (basic.qos). With many
@@ -304,7 +309,7 @@ class RabbitMQClient:
                 logger.info(f"RabbitMQ connected to {self._host}:{self._port} (readonly: non-destructive reads, buffered writes)")
             else:
                 logger.info(f"RabbitMQ connected to {self._host}:{self._port} "
-                            f"(manual ack, prefetch={self.PREFETCH_COUNT}, heartbeat={self._heartbeat}s)")
+                            f"(manual ack, prefetch={self.PREFETCH_COUNT})")
             return 0
         except Exception as e:
             logger.error(f"RabbitMQ ERROR. Failed to connect, error: {e}")

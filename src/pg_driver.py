@@ -7,14 +7,14 @@ The driver owns the RAG schema: ensure_schema() runs the idempotent
 DDL (the extensions, the tables and the HNSW / BM25 indexes) and is
 the source of truth for it. In debug mode (DEBUG env var), readonly is
 enforced and the client still connects to the real server: the reads
-check the real tables (the docs.url dedup stays honest) while the DDL
+check the real tables (the docs.file_name dedup stays honest) while the DDL
 and the writes are buffered in internal storage so the server remains
 unchanged (the session is additionally pinned READ ONLY as a
 backstop).
 
 Usage:
     # Production (default)
-    pg_client = PostgresDBClient(host="localhost", port=5432, dbname="rag_db")
+    pg_client = PostgresDBClient(host="postgres", port=5432, dbname="rag_db")
 
     # Debug mode (readonly enforced)
     pg_client = PostgresDBClient(readonly=True)
@@ -103,8 +103,8 @@ class PostgresDBClient:
     tables).
 
     Always connects to a real Postgres server. In readonly mode the
-    real tables are still checked by the reads (the docs.url dedup
-    stays honest) while the DDL and the writes are buffered in
+    real tables are still checked by the reads (the docs.file_name
+    dedup stays honest) while the DDL and the writes are buffered in
     internal storage so the server remains unchanged.
 
     The schema is owned by ensure_schema() (idempotent DDL: the
@@ -116,13 +116,13 @@ class PostgresDBClient:
         async with PostgresDBClient() as client:
             await client.connect()
             await client.ensure_schema()
-            doc_id = await client.insert_story(url, title, date, ppl, chunks)
+            doc_id = await client.insert_story(file_name, title, date, chunks)
 
         # Debug mode
         async with PostgresDBClient(readonly=True) as client:
             await client.connect()
             await client.ensure_schema()
-            doc_id = await client.insert_story(url, title, date, ppl, chunks)
+            doc_id = await client.insert_story(file_name, title, date, chunks)
     """
 
     EMBEDDING_DIM = 1024  # the jina-v3 embedding dimension (vector(1024))
@@ -136,9 +136,7 @@ class PostgresDBClient:
     # The expected shape of the RAG schema (ensure_schema is the source
     # of truth; the checks below detect a legacy table layout).
     _EXPECTED_DOCS_COLS = frozenset({
-        "id", "url", "title", "date",
-        "ppl_per_word", "ppl_per_token", "ppl_tokens", "ppl_words",
-        "ppls", "ppl_frag_p90", "ppl_error",
+        "id", "title", "file_name", "date",
     })
     _EXPECTED_CHUNKS_COLS = frozenset({
         "id", "doc_id", "prev_chunk_id", "next_chunk_id",
@@ -146,27 +144,20 @@ class PostgresDBClient:
     })
     # The canonical DDL (idempotent - the driver owns the RAG schema, the
     # legacy scripts/postgre_init.py is not part of the pipeline).
-    # docs.url is the story file location (the queue's file_path) and the
-    # unique idempotency key of the index; the ppl_* columns are the
-    # story's perplexity metrics (the monitoring data the scrapper
-    # measured pre-publish - stored as-is, a failed measurement comes
-    # out null).
+    # docs.file_name is the story file location (the queue's
+    # file_path) and the unique idempotency key of the index; the docs
+    # row holds ONLY the init-file fields (id, title, file_name, date)
+    # - the story's ppl_* metrics are the monitor's health indicator
+    # (reported via the monitor's event score), never stored here.
     _DDL = (
         "CREATE EXTENSION IF NOT EXISTS vector;",
         "CREATE EXTENSION IF NOT EXISTS pg_textsearch;",
         """
         CREATE TABLE IF NOT EXISTS docs (
             id              BIGSERIAL PRIMARY KEY,
-            url             TEXT NOT NULL UNIQUE,
             title           TEXT NOT NULL,
-            date            DATE NOT NULL,
-            ppl_per_word    DOUBLE PRECISION,
-            ppl_per_token   DOUBLE PRECISION,
-            ppl_tokens      INTEGER,
-            ppl_words       INTEGER,
-            ppls            JSONB,
-            ppl_frag_p90    DOUBLE PRECISION,
-            ppl_error       TEXT
+            file_name       TEXT NOT NULL UNIQUE,
+            date            DATE NOT NULL
         );
         """,
         f"""
@@ -191,7 +182,7 @@ class PostgresDBClient:
 
     def __init__(
         self,
-        host: str = "localhost",
+        host: str = "postgres",
         port: int = 5432,
         dbname: str = "rag_db",
         user: str = "postgres",
@@ -223,10 +214,11 @@ class PostgresDBClient:
         self._user = user
         self._password = password
         self._connected = False
-        # Readonly-mode state: url -> the synthetic doc id buffered in
-        # this run (the docs.url dedup is still checked against the real
-        # tables; only the writes buffer). The synthetic ids start past
-        # the real docs (see connect) so they can never collide.
+        # Readonly-mode state: file_name -> the synthetic doc id
+        # buffered in this run (the docs.file_name dedup is still
+        # checked against the real tables; only the writes buffer).
+        # The synthetic ids start past the real docs (see connect)
+        # so they can never collide.
         self._buffered_docs: Dict[str, int] = {}
         self._synthetic_doc_id = 1
 
@@ -408,9 +400,10 @@ class PostgresDBClient:
     async def ensure_schema(self) -> int:
         """
         Ensure the RAG schema is present and current (idempotent):
-        the extensions (vector, pg_textsearch), docs(id, url UNIQUE,
-        title, date, ppl_per_word, ppl_per_token, ppl_tokens,
-        ppl_words, ppls, ppl_frag_p90, ppl_error),
+        the extensions (vector, pg_textsearch),
+        docs(id, file_name UNIQUE, title, date) - the init-file
+        fields only (the ppl_* metrics are the monitor's health
+        indicator, never stored in Postgres),
         chunks(id, doc_id FK, prev_chunk_id / next_chunk_id NOT NULL
         DEFAULT 0, offset / len (tokens of the story's own
         tokenization), embedding vector(EMBEDDING_DIM), raw_text) and
@@ -451,7 +444,7 @@ class PostgresDBClient:
             return -1
 
         try:
-            legacy = (docs_cols is not None and "url" not in docs_cols) \
+            legacy = (docs_cols is not None and "file_name" not in docs_cols) \
                      or (chunks_cols is not None and "raw_text" not in chunks_cols)
             if legacy:
                 (docs_count, chunks_count) = await self._table_counts()
@@ -475,35 +468,36 @@ class PostgresDBClient:
             logger.error(f"Failed to ensure the Postgres RAG schema, error: {e}")
             return -1
 
-    async def doc_exists(self, url: str) -> int:
+    async def doc_exists(self, file_name: str) -> int:
         """
-        Check whether a story (by its url - the story file location,
-        the docs.url unique key) is already indexed.
+        Check whether a story (by its file_name - the story file
+        location, the docs.file_name unique key) is already indexed.
 
         In readonly mode the internal buffer (this run's buffered
         docs) is checked first - the dedup stays honest across the
         non-destructive re-reads of the queue head.
 
         Returns:
-            1 if the url is already indexed
-            0 if the url is not indexed yet
+            1 if the file_name is already indexed
+            0 if the file_name is not indexed yet
             -1 on error
         """
         if self._conn is None:
             logger.error("Postgres client is not yet opened!")
             return -1
 
-        if self.readonly and url in self._buffered_docs:
-            logger.debug(f"URL already indexed (internal storage): {url}")
+        if self.readonly and file_name in self._buffered_docs:
+            logger.debug(f"Story already indexed (internal storage): {file_name}")
             return 1
         try:
-            cursor = await self._conn.execute("SELECT 1 FROM docs WHERE url = %s", (url,))
+            cursor = await self._conn.execute(
+                "SELECT 1 FROM docs WHERE file_name = %s", (file_name,))
             row = await cursor.fetchone()
         except Exception as e:
             logger.error(f"Postgres error: {e}")
             return -1
         if row is not None:
-            logger.debug(f"URL already indexed (Postgres): {url}")
+            logger.debug(f"Story already indexed (Postgres): {file_name}")
         return 1 if row is not None else 0
 
     async def get_doc(self, doc_id: int) -> Optional[Dict[str, Any]]:
@@ -511,12 +505,10 @@ class PostgresDBClient:
         Fetch one document row.
 
         Returns:
-            {"id", "url", "title", "date", "ppl_per_word",
-            "ppl_per_token", "ppl_tokens", "ppl_words", "ppls",
-            "ppl_frag_p90", "ppl_error"} (the ppl_* fields are the
-            monitoring data stored as-is - null when the measurement
-            failed) - or None when the doc does not exist (or on
-            error, logged).
+            {"id", "title", "file_name", "date"} (the init-file
+            fields only - the ppl_* metrics are the monitor's health
+            indicator, never stored) - or None when the doc does not
+            exist (or on error, logged).
         """
         if self._conn is None:
             logger.error("Postgres client is not yet opened!")
@@ -524,9 +516,7 @@ class PostgresDBClient:
         try:
             cursor = await self._conn.execute(
                 """
-                SELECT id, url, title, date,
-                       ppl_per_word, ppl_per_token, ppl_tokens, ppl_words,
-                       ppls, ppl_frag_p90, ppl_error
+                SELECT id, title, file_name, date
                 FROM docs WHERE id = %s
                 """, (doc_id,))
             row = await cursor.fetchone()
@@ -535,32 +525,26 @@ class PostgresDBClient:
             return None
         if row is None:
             return None
-        return { "id"          : row[0],
-                 "url"         : row[1],
-                 "title"       : row[2],
-                 "date"        : row[3],
-                 "ppl_per_word" : row[4],
-                 "ppl_per_token" : row[5],
-                 "ppl_tokens"  : row[6],
-                 "ppl_words"   : row[7],
-                 "ppls"        : row[8],
-                 "ppl_frag_p90" : row[9],
-                 "ppl_error"   : row[10] }
+        return { "id"        : row[0],
+                 "title"     : row[1],
+                 "file_name" : row[2],
+                 "date"      : row[3] }
 
-    async def get_doc_id_by_url(self, url: str) -> Optional[int]:
+    async def get_doc_id_by_file_name(self, file_name: str) -> Optional[int]:
         """
-        Get the doc id of an indexed story by its url (the story file
-        location, the docs.url unique key).
+        Get the doc id of an indexed story by its file_name (the
+        story file location, the docs.file_name unique key).
 
         Returns:
-            The doc id (> 0), or None when the url is not indexed (or
-            on error, logged).
+            The doc id (> 0), or None when the file_name is not
+            indexed (or on error, logged).
         """
         if self._conn is None:
             logger.error("Postgres client is not yet opened!")
             return None
         try:
-            cursor = await self._conn.execute("SELECT id FROM docs WHERE url = %s", (url,))
+            cursor = await self._conn.execute(
+                "SELECT id FROM docs WHERE file_name = %s", (file_name,))
             row = await cursor.fetchone()
         except Exception as e:
             logger.error(f"Postgres error: {e}")
@@ -880,45 +864,41 @@ class PostgresDBClient:
 
     async def insert_story(
         self,
-        url: str,
+        file_name: str,
         title: str,
         date: str,
-        ppl: Dict[str, Any],
         chunks: List[ChunkRow]
     ) -> int:
         """
-        Atomically index one story: the docs row (url, title, date +
-        the story's perplexity metrics from the queue message - the
-        monitoring data) + every chunk row + the prev/next link pass
-        in ONE transaction (so a crash can never leave a document
-        without its chunks - which the url dedup would then skip
-        forever).
+        Atomically index one story: the docs row (the init-file
+        fields only - title, file_name, date; the story's ppl_*
+        metrics are NOT stored, they are the monitor's health
+        indicator) + every chunk row + the prev/next link pass in
+        ONE transaction (so a crash can never leave a document
+        without its chunks - which the file_name dedup would then
+        skip forever).
 
-        The docs row is inserted with ON CONFLICT (url) DO NOTHING -
-        the unique url is the idempotency key of the whole run: a
-        story is indexed exactly once no matter how many workers /
-        runs see it. The chunks are inserted in row order (RETURNING
-        id), then linked from that order: prev_chunk_id[i] = id[i-1]
-        (0 for the first), next_chunk_id[i] = id[i+1] (0 for the
-        last) - 0 means no prev/next chunk.
+        The docs row is inserted with ON CONFLICT (file_name)
+        DO NOTHING - the unique file_name is the idempotency key of
+        the whole run: a story is indexed exactly once no matter how
+        many workers / runs see it. The chunks are inserted in row
+        order (RETURNING id), then linked from that order:
+        prev_chunk_id[i] = id[i-1] (0 for the first),
+        next_chunk_id[i] = id[i+1] (0 for the last) - 0 means no
+        prev/next chunk.
 
-        In readonly mode the url dedup is still checked against the
-        real tables (and the internal buffer from this run), then the
-        doc + chunks are buffered with a synthetic id (the links are
-        resolved against the synthetic ids); the server is not
-        modified.
+        In readonly mode the file_name dedup is still checked against
+        the real tables (and the internal buffer from this run),
+        then the doc + chunks are buffered with a synthetic id (the
+        links are resolved against the synthetic ids); the server is
+        not modified.
 
         Args:
-            url: The story file location (docs.url, unique - the
-                 queue's file_path).
+            file_name: The story file location (docs.file_name,
+                       unique - the queue's file_path).
             title: The story title (docs.title).
             date: The crawl date, "YYYY-MM-DD" (docs.date - the
                   queue's timestamp, the news/<date> folder name).
-            ppl: The story's perplexity metrics from the queue message
-                 (ppl_per_word / ppl_per_token / ppl_tokens /
-                 ppl_words / ppls / ppl_frag_p90 / ppl_error) - the
-                 monitoring data, stored as-is (a missing / failed
-                 field comes out null).
             chunks: The chunk rows (offset, length, raw_text, the
                     precomputed embedding) in document order -
                     offset/length are tokens of the story's own
@@ -927,27 +907,26 @@ class PostgresDBClient:
                     computed on.
 
         Returns:
-            The new doc id (> 0) on success, 0 if the url is already
-            indexed (nothing inserted), -1 on error (the whole
-            transaction is rolled back).
+            The new doc id (> 0) on success, 0 if the file_name is
+            already indexed (nothing inserted), -1 on error (the
+            whole transaction is rolled back).
         """
         if self._conn is None:
             logger.error("Postgres client is not yet opened!")
             return -1
-        if not url:
-            logger.error("Postgres insert_story: no url given.")
+        if not file_name:
+            logger.error("Postgres insert_story: no file_name given.")
             return -1
 
         if self.readonly:
-            return await self._insert_story_buffered(url, title, date, ppl, chunks)
-        return await self._insert_story_real(url, title, date, ppl, chunks)
+            return await self._insert_story_buffered(file_name, title, date, chunks)
+        return await self._insert_story_real(file_name, title, date, chunks)
 
     async def _insert_story_real(
         self,
-        url: str,
+        file_name: str,
         title: str,
         date: str,
-        ppl: Dict[str, Any],
         chunks: List[ChunkRow]
     ) -> int:
         """
@@ -956,29 +935,23 @@ class PostgresDBClient:
         transaction (a crash can never leave a document without its
         chunks).
         """
-        from psycopg.types.json import Jsonb
         try:
             async with self._conn.transaction():
-                # The doc row (ON CONFLICT (url) DO NOTHING - the unique
-                # url is the idempotency key of the whole run).
+                # The docs row (the init-file fields only - ON
+                # CONFLICT (file_name) DO NOTHING: the unique
+                # file_name is the idempotency key of the whole run).
                 cursor = await self._conn.execute(
                     """
-                    INSERT INTO docs (url, title, date, ppl_per_word, ppl_per_token,
-                                      ppl_tokens, ppl_words, ppls, ppl_frag_p90, ppl_error)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (url) DO NOTHING
+                    INSERT INTO docs (title, file_name, date)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (file_name) DO NOTHING
                     RETURNING id
                     """,
-                    (url, title, date,
-                     _num(ppl.get("ppl_per_word")), _num(ppl.get("ppl_per_token")),
-                     _int(ppl.get("ppl_tokens")), _int(ppl.get("ppl_words")),
-                     Jsonb(ppl["ppls"]) if ppl.get("ppls") is not None else None,
-                     _num(ppl.get("ppl_frag_p90")),
-                     str(ppl["ppl_error"]) if ppl.get("ppl_error") else None),
+                    (title, file_name, date),
                 )
                 row = await cursor.fetchone()
                 if row is None:
-                    logger.debug(f"Story already indexed (url): {url}")
+                    logger.debug(f"Story already indexed (file_name): {file_name}")
                     return 0
                 doc_id = row[0]
                 # The chunk rows, in document order (the ids are
@@ -1004,7 +977,7 @@ class PostgresDBClient:
                     await self._conn.execute(
                         "UPDATE chunks SET prev_chunk_id = %s, next_chunk_id = %s WHERE id = %s",
                         (prev_id, next_id, chunk_id))
-            logger.info(f"Postgres inserted story doc {doc_id}: {len(chunks)} chunks (url: {url})")
+            logger.info(f"Postgres inserted story doc {doc_id}: {len(chunks)} chunks (file_name: {file_name})")
             return doc_id
         except Exception as e:
             logger.error(f"Postgres insert_story failed (the transaction was rolled back), error: {e}")
@@ -1012,35 +985,35 @@ class PostgresDBClient:
 
     async def _insert_story_buffered(
         self,
-        url: str,
+        file_name: str,
         title: str,
         date: str,
-        ppl: Dict[str, Any],
         chunks: List[ChunkRow]
     ) -> int:
         """
-        Readonly implementation of insert_story: the url dedup is
-        still checked against the real tables (and the internal
+        Readonly implementation of insert_story: the file_name dedup
+        is still checked against the real tables (and the internal
         buffer from this run), then the doc is buffered with a
         synthetic id; the server is not modified.
         """
-        if url in self._buffered_docs:
-            logger.debug(f"URL already indexed (internal storage): {url}")
+        if file_name in self._buffered_docs:
+            logger.debug(f"Story already indexed (internal storage): {file_name}")
             return 0
         try:
-            cursor = await self._conn.execute("SELECT 1 FROM docs WHERE url = %s", (url,))
+            cursor = await self._conn.execute(
+                "SELECT 1 FROM docs WHERE file_name = %s", (file_name,))
             row = await cursor.fetchone()
         except Exception as e:
             logger.error(f"Postgres error: {e}")
             return -1
         if row is not None:
-            logger.debug(f"URL already indexed (Postgres): {url}")
+            logger.debug(f"Story already indexed (Postgres): {file_name}")
             return 0
         doc_id = self._synthetic_doc_id
         self._synthetic_doc_id += 1
-        self._buffered_docs[url] = doc_id
+        self._buffered_docs[file_name] = doc_id
         logger.debug(f"Readonly Postgres buffered story: doc {doc_id} ({len(chunks)} chunks, "
-                     f"url: {url}, title: {title}, date: {date})")
+                     f"file_name: {file_name}, title: {title}, date: {date})")
         return doc_id
 
     async def __aenter__(self):

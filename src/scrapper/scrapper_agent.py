@@ -24,6 +24,7 @@ import difflib
 import json
 import gzip
 import httpx
+import httpx2
 import math
 import bisect
 import statistics
@@ -136,12 +137,15 @@ if DEBUG:
 # Import the unified client with readonly support
 # This module was moved to the src/ directory root; it is importable
 # thanks to the sys.path insertion above.
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, CRAWLER_JSON_QUEUE, SCRAPPER_JSON_QUEUE
 from monitor_server import MonitorLogger
+from app_conf import read_app_credentials
 
 # The RabbitMQ queues of the pipeline (see the data flow above):
-CRAWLER_JSON_QUEUE = "crawler_json_queue"     # input - raw-HTML file references published by the crawler
-PROCESSED_STORY_QUEUE = "scrapper_json_queue" # output - the queue for processed stories
+# CRAWLER_JSON_QUEUE / SCRAPPER_JSON_QUEUE are the canonical names from
+# rabbit_driver (provisioned by docker/init_rabbitmq.sh);
+# PROCESSED_STORY_QUEUE is the role-local alias of the output queue.
+PROCESSED_STORY_QUEUE = SCRAPPER_JSON_QUEUE   # output - the queue for processed stories
 
 
 # =====================================================================
@@ -1052,8 +1056,13 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
         source_file_path = message.get("file_path")
         if not source_file_path :
             logger.error(f"Malformed queue message (no file_path): {message}")
+            # The terminal document event (this unprocessable input settles
+            # the document): counted as a malformed (upstream producer)
+            # failure.
             if monitor_logger :
-                monitor_logger.emit("rabbit_in", "Failure", doc_url=str(message)[:200], message="malformed queue message (no file_path)")
+                await monitor_logger.emit("document", "Failure", doc_url=str(message)[:200],
+                                          message="malformed queue message (no file_path)",
+                                          fields={ "fail_stage" : "malformed" })
             # Settle the in-flight message: it is unprocessable. In production
             # mode it is discarded (acked); in readonly mode the settle is a
             # non-destructive requeue of the head message.
@@ -1061,8 +1070,6 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
             continue
         html_file_name = os.path.basename(source_file_path)
         logger.debug(f"Read queue message: {html_file_name} (url: {message.get('url', '')})")
-        if monitor_logger :
-            monitor_logger.emit("rabbit_in", "OK", doc_url=source_file_path)
 
         # Upload: read the raw HTML of the current file from disk
         try :
@@ -1070,8 +1077,12 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
                 file_content = f.read()
         except Exception as e :
             logger.error(f"Failed to upload {source_file_path}, error: {e}")
+            # The terminal document event: the source file is unreadable
+            # (the agent's file part of the harness).
             if monitor_logger :
-                monitor_logger.emit("harness", "Failure", doc_url=source_file_path, message=f"upload failed: {e}")
+                await monitor_logger.emit("document", "Failure", doc_url=message.get("url") or source_file_path,
+                                          message=f"upload failed: {e}",
+                                          fields={ "fail_stage" : "file" })
             # Settle the in-flight message: the file is unreadable. In
             # production mode it is discarded (acked); in readonly mode the
             # settle is a non-destructive requeue of the head message.
@@ -1086,8 +1097,11 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
         # audits skip).
         if not file_content or not file_content.strip() :
             logger.error(f"No content uploaded for {html_file_name}. Skipping the file.")
+            # The terminal document event: no content to extract.
             if monitor_logger :
-                monitor_logger.emit("harness", "Failure", doc_url=source_file_path, message="no content in the file")
+                await monitor_logger.emit("document", "Failure", doc_url=message.get("url") or source_file_path,
+                                          message="no content in the file",
+                                          fields={ "fail_stage" : "file" })
             await rabbit_manager.ack_pending()
             continue
 
@@ -1107,9 +1121,6 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
         llm_verdict = (state.get("llm_audit_history") or [{}])[-1]
         accepted = llm_verdict.get("verdict") == "pass"
         story = str(state["process_history"][-1].get("article", "")).strip() if accepted else ""
-        if accepted :
-            if monitor_logger :
-                monitor_logger.emit("harness", "OK", doc_url=source_file_path)
         requeue = False
         atomically_settled = False
         if story :
@@ -1118,15 +1129,13 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
             # the publish; the perplexity fields simply come out null).
             ppl = await _news_story_perplexity(story, llm_servitor=llm_servitor)
             if ppl.get("ppl_per_word") is None :
+                # Monitoring-only: the document still succeeds (the score
+                # comes out null; the terminal OK event notes the failure).
                 logger.error(f"{html_file_name}: PERPLEXITY failed: {ppl.get('ppl_error')}")
-                if monitor_logger :
-                    monitor_logger.emit("perplexity", "Failure", doc_url=source_file_path, message=str(ppl.get("ppl_error", ""))[:200])
             else :
                 logger.info(f"{html_file_name}: PERPLEXITY ppl_per_word={ppl['ppl_per_word']} "
                             f"(ppl_per_token={ppl['ppl_per_token']}, tokens={ppl['ppl_tokens']}, words={ppl['ppl_words']}, "
                             f"ppls={ppl.get('ppls')}, ppl_frag_p90={ppl.get('ppl_frag_p90')})")
-                if monitor_logger :
-                    monitor_logger.emit("perplexity", "OK", doc_url=source_file_path, score=ppl["ppl_per_word"])
 
             # Save the story document, compressed, to the news directory:
             # the sibling of the source HTML root (./html -> ./news), with
@@ -1175,18 +1184,22 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
                 if publish_status == 1 :
                     pages_saved += 1
                     atomically_settled = True
+                    # The terminal document event: the extraction succeeded
+                    # (the story is published; the score is null when the
+                    # perplexity measurement failed).
                     if monitor_logger :
-                        monitor_logger.emit("rabbit_out", "OK", doc_url=source_file_path)
+                        await monitor_logger.emit("document", "OK", doc_url=message.get("url") or source_file_path,
+                                                  score=ppl.get("ppl_per_word"),
+                                                  message=(f"perplexity failed: {ppl['ppl_error']}" if ppl.get("ppl_error") else None))
                 else :
                     # The atomic publish+ack failed: requeue the message so
                     # the story is processed (and published) again by this or
                     # another worker; the document save above is idempotent.
-                    # (When the channel died the broker has already requeued
-                    # the input message and requeue_pending() below is a
-                    # harmless no-op on the cleared in-flight state.)
+                    # NO terminal event here: the document settles on a later
+                    # pass. (When the channel died the broker has already
+                    # requeued the input message and requeue_pending() below
+                    # is a harmless no-op on the cleared in-flight state.)
                     logger.error(f"Failed to atomically publish+ack the story for {html_file_name}; the message will be requeued.")
-                    if monitor_logger :
-                        monitor_logger.emit("rabbit_out", "Failure", doc_url=source_file_path, message="atomic publish+ack failed; the message is requeued")
                     requeue = True
         else :
             # No usable story (budget exhausted, a process error, or a
@@ -1195,8 +1208,12 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
             fail_note = str(llm_verdict.get("fail_stuff", "")).strip()[:200]
             logger.warning(f"{html_file_name}: extraction failed after {attempts} attempt(s): "
                            f"{fail_note or 'no audit detail'}")
+            # The terminal document event: the extraction (the LLM harness
+            # part) produced no usable story.
             if monitor_logger :
-                monitor_logger.emit("harness", "Warning", doc_url=source_file_path, message=fail_note or "no audit detail")
+                await monitor_logger.emit("document", "Failure", doc_url=message.get("url") or source_file_path,
+                                          message=fail_note or "no audit detail",
+                                          fields={ "fail_stage" : "extraction" })
         # Settle the in-flight message now that its processing has fully
         # completed:
         #  * requeue   - the atomic publish+ack failed (and the channel is
@@ -1222,7 +1239,7 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
 
 
 async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
-                            rabbit_host : str = "localhost", rabbit_port : int = 5672) :
+                            rabbit_host : str = "rabbitmq", rabbit_port : int = 5672) :
     # ------------------------------------------------------------------
     # System bootstrap. Workflow:
     #   1. Plug in the LLM base (OpenAI-compatible vLLM endpoint) with tool
@@ -1240,11 +1257,6 @@ async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
     #   automatically on the way out, and the driver's error code becomes
     #   the return value of this function.
     # ------------------------------------------------------------------
-    # Pipeline monitor: probe the local monitor server once at start - the
-    # stage events are reported to it while it is up and skipped otherwise
-    # (monitor_logger is None when the monitor is unavailable).
-    monitor_logger = MonitorLogger.connect("scrapper_agent")
-
     # Plug-in LLM.
     # chat_template_kwargs (vLLM) are set on the client via extra_body:
     # a per-call RunnableConfig is NOT forwarded to the OpenAI-compatible API
@@ -1261,15 +1273,21 @@ async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
                            # (default 2h) to answer; max_retries=0 keeps the
                            # harness attempt budget as the sole retry
                            # authority (no SDK-level duplicate requests).
-                           timeout=httpx.Timeout(connect=10.0, read=LLM_READ_TIMEOUT_S, write=300.0, pool=10.0),
+                           # httpx2.Timeout (NOT httpx.Timeout): openai SDK
+                           # 3.x runs its HTTP layer on the httpx2 fork, which
+                           # rejects a foreign httpx.Timeout at client
+                           # construction (TypeError).
+                           timeout=httpx2.Timeout(connect=10.0, read=LLM_READ_TIMEOUT_S, write=300.0, pool=10.0),
                            max_retries=0,
                            extra_body={ "chat_template_kwargs" : { "enable_thinking" : True, "reasoning_effort" : "high" } }, )
-    # Test LLM connectivity with a simple ping (a trivial prompt; the
-    # LLM_PING_TIMEOUT_S window lets it queue behind in-flight generations
-    # on a busy server while still catching a dead endpoint)
+    # Test LLM connectivity with a simple ping: a completed ainvoke proves
+    # the endpoint is reachable even if the visible content is empty (a
+    # thinking-first model may answer in reasoning_content only), and the
+    # LLM_PING_TIMEOUT_S window lets the ping queue behind in-flight
+    # generations on a busy server instead of failing a healthy-but-busy one.
     try :
         response = await asyncio.wait_for( llm_base.ainvoke("ping"), timeout=LLM_PING_TIMEOUT_S )
-        assert bool(response and response.content) , "Failed to connect LLM!"
+        assert response is not None , "Failed to connect LLM!"
     except Exception as e :
         logger.error(f"LLM Failed with error code {e}")
         return -1
@@ -1301,20 +1319,27 @@ async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
     # The servitor client is closed on every exit path below (the driver's
     # error code becomes the return value of this function).
     try :
-        # Link RabbitMQ
-        # AMQP heartbeat (RABBIT_HEARTBEAT, seconds, default 300): the client
-        # keeps heartbeating while the event loop runs - including during long
-        # LLM calls - so the broker only times out a truly frozen worker, whose
-        # in-flight message is requeued and the channel re-opened on the next
-        # pull; raise the value if a processing cycle may outlive the window.
+        # Link RabbitMQ. The broker credentials are composed from the
+        # per-user ~/app.conf base pair (the Dockerfile-written file, shared
+        # with the stealth-browser MCP server config) and the agent name -
+        # the broker's dedicated "scrapper" role user (provisioned by
+        # docker/init_rabbitmq.sh); the legacy scrapper/scrapper pair is only
+        # the fallback when the file is absent.
+        rabbit_username, rabbit_password = read_app_credentials(service="scrapper", defaults=("scrapper", "scrapper"))
         async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
                                   publish_queue_name=PROCESSED_STORY_QUEUE, receive_queue_name=CRAWLER_JSON_QUEUE,
-                                  username="scrapper", password="scrapper",
-                                  heartbeat=int(os.environ.get("RABBIT_HEARTBEAT", "300"))) as rabbit_manager :
+                                  username=rabbit_username, password=rabbit_password) as rabbit_manager :
             rabbit_err_code = await rabbit_manager.connect()
             if rabbit_err_code:
                 logger.error(f"Failed to connect RabbitMQ at host {rabbit_manager.host} port {rabbit_manager.port}")
                 return 1
+
+            # Pipeline monitor: bind the logger to the connected client -
+            # the terminal document events are published to the broker's
+            # monitor_json_queue on this role user (the queue buffers while
+            # the monitor is down; in DEBUG mode the client buffers the
+            # events in memory).
+            monitor_logger = MonitorLogger.connect("scrapper_agent", rabbit_manager)
 
             if rabbit_manager.readonly :
                 logger.info(f"DEBUG. RabbitMQ readonly mode: reads from {CRAWLER_JSON_QUEUE} are non-destructive "
@@ -1342,7 +1367,7 @@ if __name__ == "__main__":
 
     parser.add_argument("--pages_max",         "-n",   type=int,  default=-1,           dest="pages_max",         help="Maximal number of pages to extract.")
     parser.add_argument("--retries_max",       "-m",   type=int,  default=3,            dest="retries_max",       help="Maximal number of extraction attempts (each attempt: processor -> deterministic audit -> LLM audit; the LLM audit verdict is terminal).")
-    parser.add_argument("--rabbit_host",       "-bh",  type=str,  default="localhost",  dest="rabbit_host",       help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",       "-bh",  type=str,  default="rabbitmq",   dest="rabbit_host",       help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",       "-bp",  type=int,  default=5672,        dest="rabbit_port",       help="RabbitMQ port.")
     args = parser.parse_args()
 

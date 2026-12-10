@@ -27,7 +27,8 @@ import httpx
 # (pg_driver, rabbit_driver) can be imported as top-level modules.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pg_driver import PostgresDBClient, ChunkRow
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, SCRAPPER_JSON_QUEUE
+from app_conf import read_app_credentials
 # The jina-v3 embedding servitor endpoint (the shared LLM config module -
 # the endpoint is configured in ONE place and the agent imports it).
 from llm_config import EMBEDDING_BASE_URL, EMBEDDING_API_KEY, EMBEDDING_MODEL_NAME, EMBEDDING_DIM
@@ -66,7 +67,9 @@ from monitor_server import MonitorLogger
 #        v
 #   rag_db (Postgres + pgvector + pg_textsearch, the schema is owned
 #        |   by the pg_driver's ensure_schema):
-#        +--> docs   (id, url UNIQUE, title, date, the ppl_* metrics)
+#        +--> docs   (id, title, file_name UNIQUE, date - the
+#                     init-file fields only; the ppl_* metrics are
+#                     the monitor's health indicator, never stored)
 #        +--> chunks (doc_id FK, the prev/next links, the token
 #                     offset/len in the story's own tokenization
 #                     (reproducible from the story file), the 1024-dim
@@ -75,9 +78,9 @@ from monitor_server import MonitorLogger
 # NOTE: in DEBUG (readonly) the run is non-destructive end to end: the
 #       queue is read one message at a time and every message is put
 #       back (never drained), the Postgres writes are buffered (the
-#       url dedup is still checked against the real tables), and the
-#       run stops as soon as the queue cycles back to an already-seen
-#       file.
+#       file_name dedup is still checked against the real tables),
+#       and the run stops as soon as the queue cycles back to an
+#       already-seen file.
 #
 # NOTE: ALL queue reads use an ENFORCED MANUAL (deferred)
 #       acknowledgment (the queue driver's discipline): a message is
@@ -114,9 +117,9 @@ from monitor_server import MonitorLogger
 #       held for milliseconds) - the RAG readers (the chat terminal)
 #       are never blocked by the data ingestion itself (their reads are
 #       snapshot-consistent); a retrieval that lands on the merge waits
-#       it out. Concurrent ingester runs are safe: the docs.url unique
-#       key + ON CONFLICT DO NOTHING index a story exactly once no
-#       matter how many runs see it.
+#       it out. Concurrent ingester runs are safe: the docs.file_name
+#       unique key + ON CONFLICT DO NOTHING index a story exactly
+#       once no matter how many runs see it.
 # =====================================================================
 
 # --- The jina-v3 embedding servitor endpoint (EMBEDDING_BASE_URL /
@@ -150,8 +153,9 @@ EMBED_BATCH_SIZE = 8
 EMBEDDING_READ_TIMEOUT_S = float(os.environ.get("EMBEDDING_READ_TIMEOUT", "3600"))
 
 # --- The RAG database (env-overridable; the defaults match the setup
-# scripts: trust auth, the rag_db created by postgre_setup.bash) ---
-PG_HOST = os.environ.get("PG_HOST", "localhost")
+# scripts: the compose service name for the host, trust auth, the rag_db
+# created by postgre_setup.bash) ---
+PG_HOST = os.environ.get("PG_HOST", "postgres")
 PG_PORT = int(os.environ.get("PG_PORT", "5432"))
 PG_DBNAME = os.environ.get("PG_DBNAME", "rag_db")
 PG_USER = os.environ.get("PG_USER", "postgres")
@@ -160,15 +164,18 @@ PG_USER = os.environ.get("PG_USER", "postgres")
 # Set the DEBUG environment variable to 'true', '1', or 'yes' (case-insensitive)
 # to use the readonly implementations: the queue reads are non-destructive
 # (messages are never removed) and the Postgres writes are buffered instead
-# of committed (the url dedup is still checked against the real tables).
+# of committed (the file_name dedup is still checked against the
+# real tables).
 DEBUG = os.environ.get('DEBUG', '').lower() in ('true', '1', 'yes')
 
 if DEBUG:
     logger.debug("INFO. Running in DEBUG mode.")
 
 # The RabbitMQ queue of the pipeline: the ingester is a pure consumer of
-# the processed-stories queue (the scrapper's output - no publish queue).
-STORY_QUEUE_NAME = "scrapper_json_queue"
+# the processed-stories queue (the scrapper's output - no publish queue);
+# the canonical name comes from rabbit_driver (provisioned by
+# docker/init_rabbitmq.sh).
+STORY_QUEUE_NAME = SCRAPPER_JSON_QUEUE
 
 # --- The driver's poison-message bounds ---
 # A content-specific chunking/embedding failure (a story the servitor
@@ -330,11 +337,11 @@ async def build_story_chunks(story : str, client : httpx.AsyncClient, token_budg
 #      embedding / index cycle, one at a time (enforced deferred
 #      acknowledgment - the message is settled only after the
 #      processing has fully completed).
-#   2. For every story: the dedup gate (docs.url - the idempotency
-#      key), the story upload from the saved .txt.gz, the equal-size
-#      token windows + the precomputed embeddings, and the atomic
-#      insert_story settle (the doc + the chunks + the prev/next links
-#      in ONE Postgres transaction).
+#   2. For every story: the dedup gate (docs.file_name - the
+#      idempotency key), the story upload from the saved .txt.gz, the
+#      equal-size token windows + the precomputed embeddings, and the
+#      atomic insert_story settle (the doc + the chunks + the
+#      prev/next links in ONE Postgres transaction).
 #   3. Log a summary and return the run error code.
 # ------------------------------------------------------------------
 async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : RabbitMQClient,
@@ -346,14 +353,15 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
     files (no story text - the text is uploaded from file_path); for
     every story the ingester computes the equal-size token windows and
     the chunk embeddings and settles the doc + chunks atomically into
-    Postgres (insert_story), with the story's perplexity metrics
-    stored alongside (monitoring data).
+    Postgres (insert_story) - the story's ppl_* metrics are NOT
+    stored (they are the monitor's health indicator - the score of
+    the terminal document event).
 
     The settle policy (the enforced deferred-ack discipline of the
     queue driver):
       * ack_pending  - the story was indexed, or was already indexed
-        / unprocessable (the url dedup is the idempotency key, so the
-        ack is safe);
+        / unprocessable (the file_name dedup is the idempotency key,
+        so the ack is safe);
       * requeue_pending - the atomic insert failed (rolled back), or
         the dedup check / the chunking failed: the story is
         reprocessed by this or another worker;
@@ -377,6 +385,13 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
     head message (the queue is never drained) and the run stops as
     soon as the queue cycles back to an already-seen file (the
     scrapper's seen_file_paths guard).
+
+    The monitor events (one terminal document event per document -
+    published to the broker's monitor_json_queue, see the run_rag
+    bootstrap note): the requeued branches (the dedup-check failure,
+    the chunking/embedding failure, the insert rollback) emit nothing;
+    the terminal branches (indexed / already indexed / the give-up
+    ack / the malformed settle) emit the event.
 
     Returns:
         0 on a clean run; 4 if the run was aborted on consecutive
@@ -427,20 +442,23 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
             # cycle.
             logger.error(f"Malformed queue message (no file_path): {message}; "
                          "settling it as unprocessable.")
+            # The terminal document event (this unprocessable input settles
+            # the document): counted as a malformed (upstream producer)
+            # failure.
             if monitor_logger :
-                monitor_logger.emit("rabbit_in", "Failure", doc_url=str(message)[:200], message="malformed queue message (no file_path)")
+                await monitor_logger.emit("document", "Failure", doc_url=str(message)[:200],
+                                          message="malformed queue message (no file_path)",
+                                          fields={ "fail_stage" : "malformed" })
             await rabbit_manager.ack_pending()
             continue
         docs_number += 1
         logger.debug(f"Read queue message: {os.path.basename(file_path)} (url: {url})")
-        if monitor_logger :
-            monitor_logger.emit("rabbit_in", "OK", doc_url=file_path)
         requeue = False
         transient = False
 
-        # The dedup gate: the story is indexed exactly once (the unique
-        # docs.url) - an idempotent re-run, or another worker got here
-        # first.
+        # The dedup gate: the story is indexed exactly once (the
+        # unique docs.file_name) - an idempotent re-run, or another
+        # worker got here first.
         exists = await pg_client.doc_exists(file_path)
         if exists == -1 :
             logger.error(f"Postgres dedup check failed for {file_path}; the message will be requeued.")
@@ -448,6 +466,13 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
             transient = True  # a Postgres failure, not a content failure
         elif exists == 1 :
             logger.info(f"Story already indexed, skipping: {file_path}")
+            # The terminal document event: the story is in the index (an
+            # idempotent re-run, or another worker got here first) - the
+            # score comes from the payload (the scrapper's measurement).
+            if monitor_logger :
+                await monitor_logger.emit("document", "OK", doc_url=url or file_path,
+                                          score=message.get("ppl_per_word"),
+                                          message="already indexed")
         else :
             # Upload: read the story text from the saved .txt.gz
             story = ""
@@ -458,6 +483,12 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
                 logger.error(f"Failed to upload {file_path}, error: {e}")
             if not story or not story.strip() :
                 logger.error(f"No content uploaded for {file_path}. Skipping the file.")
+                # The terminal document event: the story file is unreadable
+                # or empty (the ingester's file part of the harness).
+                if monitor_logger :
+                    await monitor_logger.emit("document", "Failure", doc_url=url or file_path,
+                                              message=f"no readable story content in {os.path.basename(file_path)}",
+                                              fields={ "fail_stage" : "file" })
             if story :
                 # Chunk the story and precompute the chunk embeddings
                 # (the model work is the embedding servitor's).
@@ -465,8 +496,10 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
                 if not result["rows"] :
                     logger.error(f"Chunking/embedding failed for {file_path}: {result['error']}; "
                                  "the message will be requeued.")
-                    if monitor_logger :
-                        monitor_logger.emit("ingest", "Warning" if result["transient"] else "Failure", doc_url=file_path, message=str(result["error"])[:200])
+                    # NO terminal document event: the story is reprocessed
+                    # by a later pass (the give-up branch emits
+                    # document/Failure fail_stage=ingest at
+                    # MAX_FILE_RETRIES).
                     requeue = True
                     transient = result["transient"]
                 else :
@@ -474,44 +507,47 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
                     # news/<date> folder name, falling back to the story
                     # file's own folder name).
                     date = message.get("timestamp") or os.path.basename(os.path.dirname(file_path))
-                    # The story's perplexity metrics (the monitoring data
-                    # the scrapper measured pre-publish - stored as-is,
-                    # a failed measurement comes out null).
-                    ppl = { "ppl_per_word"  : message.get("ppl_per_word"),
-                            "ppl_per_token" : message.get("ppl_per_token"),
-                            "ppl_tokens"    : message.get("ppl_tokens"),
-                            "ppl_words"     : message.get("ppl_words"),
-                            "ppls"          : message.get("ppls"),
-                            "ppl_frag_p90"  : message.get("ppl_frag_p90") }
-                    if message.get("ppl_error") :
-                        ppl["ppl_error"] = message["ppl_error"]
+                    # The story's ppl_* metrics are NOT stored in
+                    # Postgres (they are the monitor's health
+                    # indicator - the score of the terminal event
+                    # below, straight from the payload the scrapper
+                    # published).
                     title = str(message.get("title", "")).strip()
                     chunks = [ ChunkRow(offset=r[0], length=r[1], raw_text=r[2], embedding=r[3])
                                for r in result["rows"] ]
                     # The atomic settle: the doc + the chunks + the
                     # prev/next links commit in ONE Postgres transaction
                     # (a crash can never leave a document without its
-                    # chunks - which the url dedup would skip forever).
-                    doc_id = await pg_client.insert_story(file_path, title, date, ppl, chunks)
+                    # chunks - which the file_name dedup would skip
+                    # forever).
+                    doc_id = await pg_client.insert_story(file_path, title, date, chunks)
                     if doc_id == 0 :
                         # Already indexed (a race with another worker):
                         # the dedup made the ack safe.
                         logger.info(f"Story already indexed (race), skipping: {file_path}")
+                        # The terminal document event (the race variant of
+                        # the dedup gate above).
                         if monitor_logger :
-                            monitor_logger.emit("postgres_out", "OK", doc_url=file_path, message="already indexed (idempotent no-op)")
+                            await monitor_logger.emit("document", "OK", doc_url=url or file_path,
+                                                      score=message.get("ppl_per_word"),
+                                                      message="already indexed (race)")
                     elif doc_id == -1 :
                         logger.error(f"Failed to index {file_path} (the transaction was rolled back); "
                                      "the message will be requeued.")
-                        if monitor_logger :
-                            monitor_logger.emit("postgres_out", "Failure", doc_url=file_path, message="insert rolled back; the message is requeued")
+                        # NO terminal document event: the story is
+                        # reprocessed by a later pass.
                         requeue = True
                         transient = True  # a Postgres failure, not a content failure
                     else :
                         docs_saved += 1
                         logger.info(f"Indexed doc {doc_id}: {len(chunks)} chunks, "
                                     f"offsets {chunks[0].offset}-{chunks[-1].offset} (file: {file_path})")
+                        # The terminal document event: the RAG put
+                        # succeeded (the score is the scrapper's
+                        # ppl_per_word, null on a failed measurement).
                         if monitor_logger :
-                            monitor_logger.emit("postgres_out", "OK", doc_url=file_path)
+                            await monitor_logger.emit("document", "OK", doc_url=url or file_path,
+                                                      score=message.get("ppl_per_word"))
         # Settle the in-flight message now that its processing has fully
         # completed:
         #  * requeue - the processing did not complete durably (the
@@ -519,10 +555,10 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
         #    atomic insert rolled back): the story is reprocessed by
         #    this or another worker;
         #  * ack     - the story was indexed (or was already indexed /
-        #    unprocessable - the url dedup is the idempotency key, so
-        #    the ack is safe): in production mode it is consumed, in
-        #    readonly mode the settle is a non-destructive requeue of
-        #    the head message.
+        #    unprocessable - the file_name dedup is the idempotency
+        #    key, so the ack is safe): in production mode it is
+        #    consumed, in readonly mode the settle is a
+        #    non-destructive requeue of the head message.
         # Settling only now means a worker crash before this point
         # leaves the message unacknowledged and the broker requeues it
         # for another worker instead of losing it.
@@ -553,6 +589,13 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
                 if fail_counts[file_path] >= MAX_FILE_RETRIES :
                     logger.error(f"Give up on {file_path} after {fail_counts[file_path]} failed attempts; "
                                  "settling the message as unprocessable (the story is skipped).")
+                    # The terminal document event: the story could not be
+                    # chunked / embedded after MAX_FILE_RETRIES attempts
+                    # (the ingester's RAG-put part of the harness).
+                    if monitor_logger :
+                        await monitor_logger.emit("document", "Failure", doc_url=url or file_path,
+                                                  message=f"chunking/embedding failed after {MAX_FILE_RETRIES} attempts",
+                                                  fields={ "fail_stage" : "ingest" })
                     await rabbit_manager.ack_pending()
                 else :
                     await rabbit_manager.requeue_pending()
@@ -586,9 +629,10 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
 
 
 async def run_rag(docs_max : int = -1,
-                  rabbit_host : str = "localhost", rabbit_port : int = 5672,
+                  rabbit_host : str = "rabbitmq", rabbit_port : int = 5672,
                   pg_host : str = PG_HOST, pg_port : int = PG_PORT,
-                  pg_dbname : str = PG_DBNAME, pg_user : str = PG_USER) -> int :
+                  pg_dbname : str = PG_DBNAME, pg_user : Optional[str] = None,
+                  pg_password : Optional[str] = None) -> int :
     """
     System bootstrap (the analog of run_stealth_graph):
       1. Plug in the jina-v3 embedding servitor (vLLM) and run the
@@ -599,19 +643,26 @@ async def run_rag(docs_max : int = -1,
          follows); any failure aborts the run (code -1).
       2. Connect Postgres (readonly in DEBUG) + ensure_schema()
          (idempotent DDL in production mode, a presence check only in
-         readonly) - hard-fail with code 1 (connect) / 2 (schema).
+         readonly) - hard-fail with code 1 (connect) / 2 (schema). The
+          credentials are the compose's dedicated per-user account
+          ${USERNAME}_postgre / ${SSH_PASSWORD}_postgre, composed from the
+          ~/app.conf base pair by the service name (explicit pg_user /
+          pg_password win over the derivation; the legacy trust-auth
+          "postgres" pair is the fallback when the file is absent).
       3. Connect RabbitMQ (reads scrapper_json_queue; the ingester is
          a pure consumer - there is no publish queue; readonly:
          non-destructive reads) - hard-fail with code 3.
       4. Launch the RAG ingester driver; the servitor client is closed
          on every exit path; the driver's error code becomes the
          return value of this function.
+      5. Monitor integration: the agent emits ONE terminal event per
+         document (document/OK when the story is indexed or found
+         already indexed - the score is the scrapper's ppl_per_word -
+         document/Failure with a fail_stage for the malformed / file /
+         ingest failures; the requeued branches emit nothing, the
+         document settles on a later pass); the events are published
+         to the broker's monitor_json_queue on the ragger role user.
     """
-    # Pipeline monitor: probe the local monitor server once at start - the
-    # stage events are reported to it while it is up and skipped otherwise
-    # (monitor_logger is None when the monitor is unavailable).
-    monitor_logger = MonitorLogger.connect("rolling_ingester")
-
     # Plug in the embedding servitor (the scrapper's servitor client,
     # analog): the read timeout is long for a busy vLLM (a request
     # may queue behind the in-flight batch - the startup health gate
@@ -670,10 +721,20 @@ async def run_rag(docs_max : int = -1,
         except Exception as e :
             logger.error(f"EMBEDDING SERVITOR Failed with error code {e}")
             return -1
+        # The Postgres credentials are composed from the per-user
+        # ~/app.conf base pair and the service name - the compose's
+        # dedicated account ${USERNAME}_postgre / ${SSH_PASSWORD}_postgre
+        # (provisioned by docker/init_postgres.sh); an explicit
+        # pg_user / pg_password override wins, the legacy trust-auth
+        # "postgres" pair is the fallback when the file is absent.
+        if pg_user is None and pg_password is None :
+            pg_user, pg_password = read_app_credentials(service="postgre",
+                                                         defaults=(PG_USER, None))
         # Link Postgres (the RAG index) and ensure the schema (the
         # idempotent DDL in production mode, a presence check only in
         # readonly/DEBUG).
-        async with PostgresDBClient(host=pg_host, port=pg_port, dbname=pg_dbname, user=pg_user) as pg_client :
+        async with PostgresDBClient(host=pg_host, port=pg_port, dbname=pg_dbname, user=pg_user,
+                                    password=pg_password) as pg_client :
             pg_err_code = await pg_client.connect()
             if pg_err_code != 0 :
                 logger.error(f"Failed to connect Postgres at host {pg_client.host} port {pg_client.port}")
@@ -687,15 +748,28 @@ async def run_rag(docs_max : int = -1,
 
             # Link RabbitMQ (the ingester is a pure consumer: it reads
             # the processed-stories queue and has no publish queue - the
-            # ragger user has read-only access to it).
+            # broker's dedicated "ragger" role user has read-only access
+            # to it). The credentials are composed from the per-user
+            # ~/app.conf base pair (the Dockerfile-written file, shared
+            # with the stealth-browser MCP server config) and the agent
+            # name (provisioned by docker/init_rabbitmq.sh); the legacy
+            # ragger/ragger pair is only the fallback when the file is
+            # absent.
+            rabbit_username, rabbit_password = read_app_credentials(service="ragger", defaults=("ragger", "ragger"))
             async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
                                       receive_queue_name=STORY_QUEUE_NAME,
-                                      username="ragger", password="ragger",
-                                      heartbeat=int(os.environ.get("RABBIT_HEARTBEAT", "300"))) as rabbit_manager :
+                                      username=rabbit_username, password=rabbit_password) as rabbit_manager :
                 rabbit_err_code = await rabbit_manager.connect()
                 if rabbit_err_code != 0 :
                     logger.error(f"Failed to connect RabbitMQ at host {rabbit_manager.host} port {rabbit_manager.port}")
                     return 3
+
+                # Pipeline monitor: bind the logger to the connected client -
+                # the terminal document events are published to the broker's
+                # monitor_json_queue on this role user (the queue buffers
+                # while the monitor is down; in DEBUG mode the client buffers
+                # the events in memory).
+                monitor_logger = MonitorLogger.connect("rolling_ingester", rabbit_manager)
                 if rabbit_manager.readonly :
                     logger.info(f"DEBUG. RabbitMQ readonly mode: reads from {STORY_QUEUE_NAME} are non-destructive "
                                 f"(messages are never removed); the run stops when the queue cycles back "
@@ -721,17 +795,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="The RAG ingester (scrapper_json_queue -> Postgres).")
 
     parser.add_argument("--docs_max",     "-n",  type=int,  default=-1,           dest="docs_max",        help="Maximal number of docs to index.")
-    parser.add_argument("--rabbit_host",  "-bh", type=str,  default="localhost",  dest="rabbit_host",     help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",  "-bh", type=str,  default="rabbitmq",   dest="rabbit_host",     help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",  "-bp", type=int,  default=5672,         dest="rabbit_port",     help="RabbitMQ port.")
     parser.add_argument("--pg_host",                  type=str,  default=PG_HOST,            dest="pg_host",       help="Postgres host.")
     parser.add_argument("--pg_port",                  type=int,  default=PG_PORT,            dest="pg_port",       help="Postgres port.")
     parser.add_argument("--pg_db",                    type=str,  default=PG_DBNAME,          dest="pg_dbname",     help="Postgres database name.")
-    parser.add_argument("--pg_user",                  type=str,  default=PG_USER,            dest="pg_user",       help="Postgres user.")
+    parser.add_argument("--pg_user",                  type=str,  default=None,            dest="pg_user",       help="Postgres user (default: the ~/app.conf per-service account ${USERNAME}_postgre; trust-auth 'postgres' fallback).")
+    parser.add_argument("--pg_password",              type=str,  default=None,            dest="pg_password",   help="Postgres password (default: the ~/app.conf per-service account ${SSH_PASSWORD}_postgre).")
     args = parser.parse_args()
 
     return_code = asyncio.run(
                    run_rag(docs_max=args.docs_max,
                            rabbit_host=args.rabbit_host, rabbit_port=args.rabbit_port,
                            pg_host=args.pg_host, pg_port=args.pg_port,
-                           pg_dbname=args.pg_dbname, pg_user=args.pg_user))
+                           pg_dbname=args.pg_dbname, pg_user=args.pg_user,
+                           pg_password=args.pg_password))
     logger.info(f"Agent finished with {return_code} error code.")

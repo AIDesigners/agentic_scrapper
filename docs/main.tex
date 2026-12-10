@@ -1,0 +1,72 @@
+\documentclass[11pt,a4paper]{book}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{amsthm}
+\usepackage{graphicx}
+\usepackage{longtable,booktabs}
+\usepackage{natbib} % should be before hyperref
+\usepackage{hyperref}
+
+\usepackage{listings}
+\usepackage{xcolor}
+\emergencystretch=1.5em
+
+% Theorem-like environments (numbered per chapter)
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[chapter]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{example}[theorem]{Example}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\lstdefinelanguage{Rust}{
+    morekeywords={
+        as, break, const, continue, crate, else, enum, extern,
+        false, fn, for, if, impl, in, let, loop, match, mod, move,
+        mut, pub, ref, return, self, Self, static, struct, super, trait,
+        true, type, unsafe, use, where, while, async, await, dyn 
+    },
+    sensitive=true,
+    morecomment=[l]{//},
+    morecomment=[s]{/*}{*/},
+    morestring=[b]",
+}
+\lstset{ 
+    language=Rust,
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue},
+    commentstyle=\color{green!50!black},
+    stringstyle=\color{red},
+    frame=single,
+    breaklines=true,
+    numbers=left
+}
+
+\title{Forecasting Trading Platform}
+\author{Neelam Memon and Oleksandr Yakovenko}
+\date{2026}
+
+\begin{document}
+
+\frontmatter
+\maketitle
+\tableofcontents
+
+\mainmatter
+\part{Theory and Fundamental Concepts}
+\include{overview}
+\include{predictions_factory}
+
+\appendix
+\part{Technical Reference}
+\include{appendix_overview}
+\include{appendix_predictions_factory}
+
+\backmatter
+\bibliographystyle{plainnat} % or unsrtnat, abbrvnat, apalike
+\bibliography{references}    % matches references.bib (omit .bib extension)
+
+\end{document}

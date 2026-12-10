@@ -70,6 +70,7 @@ import sys
 import asyncio
 import re
 import json
+import time
 import datetime
 import uuid
 import gzip
@@ -84,12 +85,13 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, AIMessage, HumanMessage, RemoveMessage
 from langgraph.graph import StateGraph, START, END
 
-from web_tools import clean_dom, BrowserProxy, StealthMCPManager
-from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME
+from web_tools import BrowserProxy, StealthMCPManager
+from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME, LLM_PING_TIMEOUT_S
 
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, CRAWLER_JSON_QUEUE
 from redis_driver import RedisDBClient
 from monitor_server import MonitorLogger
+from app_conf import read_app_credentials
 
 
 # --- Yahoo Finance crawl defaults ------------------------------------------
@@ -317,6 +319,14 @@ class YahooAgenticState(TypedDict):
             node treats it as read-only.
         deepness_max (int): Maximum depth allowed for tree exploration.
         pages_saved (List[int]): Counter of saved financial stories.
+        pages_discarded (List[int]): Counter of the agent's discards (the
+            IRRELEVANT verdict + the oversized hard-skip).
+        browser_failures (List[int]): Counter of the pages that stayed empty
+            after all the refetch attempts (the browser / harness part).
+        llm_failed (List[int]): Counter of the pages discarded on an LLM
+            classification failure (not marked visited).
+        skipped_visited (List[int]): Counter of the URLs skipped in the DFS
+            traversal as already visited.
         retries_max (int): Maximum refetch attempts for empty page content.
         browser_state (List[str]): Current browser page content (cleaned DOM);
             always emptied at the end of a page cycle.
@@ -332,6 +342,10 @@ class YahooAgenticState(TypedDict):
     url_current      : str
     deepness_max     : int
     pages_saved      : List[int]
+    pages_discarded  : List[int]
+    browser_failures : List[int]
+    llm_failed       : List[int]
+    skipped_visited  : List[int]
     retries_max      : int
     browser_state    : List[str]
     html_folder_name : str
@@ -395,6 +409,14 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
              touched) via the managed browser, re-fetches the sanitized content,
              and uses the expanded content when it grew (otherwise the flow
              continues unchanged).
+        8. Monitor integration: the agent emits ONE terminal event per
+           document (document/OK when a story is generated: saved +
+           published) plus ONE terminal run_summary per run (start/end
+           timestamps, the root url, the retrieved / browser-failed /
+           llm-failed / discarded / published / skipped-visited counters,
+           the error code); the run summary is emitted on every exit of
+           the crawl loop (the critical publish-abort, error code 2,
+           included).
     Args:
         url_string (str): The entry point URL (defaults to ca.finance.yahoo.com
             at the run_stealth_graph_yahoo / CLI level).
@@ -528,13 +550,12 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
             if state["browser_state"][0] :
                 break
         if not state["browser_state"][0] :
+            # The browser / harness part gave up on this page (all refetch
+            # attempts empty): counted for the run summary, NOT marked
+            # visited (the URL stays eligible for a future run).
             logger.warning(f"EMPTY PAGE after {state['retries_max'] + 1} attempts. Moving on: {state['url_current']}")
-            if monitor_logger :
-                monitor_logger.emit("web_access", "Failure", doc_url=state["url_current"],
-                                     message=f"empty page after {state['retries_max'] + 1} attempts")
+            state["browser_failures"][0] += 1
             return None # Exhausted refetches
-        if monitor_logger :
-            monitor_logger.emit("web_access", "OK", doc_url=state["url_current"])
 
         # --- 2. FIRST-STORY "MORE CONTENT" CHECK (Yahoo-specific, NO LLM) ---
         # is_root is captured here, BEFORE the link-extraction push below (the
@@ -660,7 +681,11 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
             prompt_tokens = 0
             logger.warning(f"TOKEN COUNT FAILED (continuing with the LLM call): {e}")
         if prompt_tokens > llm_base_context_len :
+            # An agent-side discard (counted for the run summary): the page
+            # is discarded WITHOUT being marked visited (the URL stays
+            # eligible for a future run).
             logger.warning(f"OVERSIZED PAGE SKIPPED. url={state['url_current']}, prompt_tokens={prompt_tokens} > context_budget={llm_base_context_len}")
+            state["pages_discarded"][0] += 1
             state["browser_state"][0] = ""
             return None
 
@@ -672,14 +697,13 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
         input_messages = [ SystemMessage(content=classifier_system_prompt), HumanMessage(content=classifier_user_prompt) ]
         try :
             response = await asyncio.wait_for(
-                llm_base.ainvoke( input_messages,
-                                  config={"configurable": {"chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"}}} ),
+                llm_base.ainvoke( input_messages ),
                                   timeout=300.0 )
         except Exception as e :
+            # Counted for the run summary; the page is discarded WITHOUT
+            # being marked visited (a failed call is not a verdict).
             logger.error(f"LLM CLASSIFICATION FAILED (page discarded, NOT marked visited): url={state['url_current']}, error={e}")
-            if monitor_logger :
-                monitor_logger.emit("page_classify_agent", "Failure", doc_url=state["url_current"],
-                                     message=str(e)[:200])
+            state["llm_failed"][0] += 1
             state["browser_state"][0] = ""
             return None
 
@@ -694,21 +718,12 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
             verdict_match = re.search(r'VERDICT:\s*(STORY|IRRELEVANT)', content, re.IGNORECASE) if content else None
             if verdict_match :
                 verdict = verdict_match.group(1).upper()
-                if monitor_logger :
-                    monitor_logger.emit("page_classify_agent", "OK", doc_url=state["url_current"],
-                                         message=f"verdict={verdict}")
             else                :
                 verdict = "IRRELEVANT"
                 logger.warning(f"UNPARSEABLE VERDICT (defaulted to IRRELEVANT): {state['url_current']}. Response tail: {(response.content or '')[-300:]!r}")
-                if monitor_logger :
-                    monitor_logger.emit("page_classify_agent", "Warning", doc_url=state["url_current"],
-                                         message="unparseable verdict (defaulted to IRRELEVANT)")
         except Exception as e :
             verdict_match = None
             logger.warning(f"VERDICT PARSE FAILED (defaulted to IRRELEVANT): {state['url_current']}, error={e}")
-            if monitor_logger :
-                monitor_logger.emit("page_classify_agent", "Warning", doc_url=state["url_current"],
-                                     message=f"verdict parse failed: {e}")
 
         if verdict == "STORY" :  # STORY  --  save it at hdd
             save_dir = os.path.join(state["html_folder_name"], state["date_str"])
@@ -734,21 +749,22 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
                 # CRITICAL: the story file is on disk but was never delivered.
                 # The page is neither counted nor marked visited (the URL stays
                 # eligible for a future run) and the driver loop aborts the
-                # crawl with error code 2.
+                # crawl with error code 2 (the aborted run is reported by the
+                # terminal run_summary event).
                 logger.error(f"PUBLISH FAILED - CRITICAL. Aborting crawl: url={state['url_current']}, file={file_path}")
-                if monitor_logger :
-                    monitor_logger.emit("rabbit_out", "Failure", doc_url=state["url_current"],
-                                         message=f"publish failed for {file_path}")
                 state["browser_state"][0] = ""
                 raise CrawlerPublishError(f"publish_json failed for url={state['url_current']}, file={file_path}")
+            # The terminal document event: the story was generated (saved +
+            # published) - the crawler's per-document health signal.
             if monitor_logger :
-                monitor_logger.emit("rabbit_out", "OK", doc_url=state["url_current"])
+                await monitor_logger.emit("document", "OK", doc_url=state["url_current"])
             logger.info(f"STORY page. Published to RabbitMQ (publish_status={rabbit_res}): url={state['url_current']}, file={file_path}")
             state["pages_saved"][0] += 1
             # Store visited URL in RedisDB
             redis_res = await state["redis_manager"].check_and_add(state["url_current"])
             logger.info(f"STORY page. Marked as visited in Redis (add_status={redis_res}): {state['url_current']}")
         else                       :  # IRRELEVANT  --  discard the page, but still mark it as visited
+            state["pages_discarded"][0] += 1
             redis_res = await state["redis_manager"].check_and_add(state["url_current"])
             logger.info(f"IRRELEVANT page. Marked as visited in Redis (add_status={redis_res}): {state['url_current']}")
         state["browser_state"][0] = ""
@@ -785,6 +801,10 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
                                  "url_current"      : "",
                                  "deepness_max"     : deepness_max,
                                 "pages_saved"      : [0,],
+                                "pages_discarded"  : [0,],
+                                "browser_failures" : [0,],
+                                "llm_failed"       : [0,],
+                                "skipped_visited"  : [0,],
                                 "retries_max"      : retries_max,
                                 "browser_state"    : ["",],
                                 "html_folder_name" : html_folder_name,
@@ -809,6 +829,7 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
     # (and no visited check) is needed to pop it.
     state["url_current"] = state["urls"][0].pop()
     error_code = 0
+    run_start_ts = time.time()  # the run summary's start timestamp
     while state["url_current"] :
         if ( pages_max > 0 and state["pages_saved"][0] >= pages_max ) : break  # break on pages limit
         logger.info(f"NEW URL. Navigating to: {state['url_current']}")
@@ -836,17 +857,39 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
                 if await state["redis_manager"].check_only(url) != 1 :
                    state["url_current"] = url
                 else                                                 :
+                    state["skipped_visited"][0] += 1
                     logger.info(f"SKIPPED URL. Already visited: {url}")
 
     logger.info(f"Saved pages:    {state['pages_saved'][0]}")
     logger.info("======================================================")
 
+    # The terminal run summary (the crawler is the periodically-relaunched
+    # batch agent: this one event per run is its health signal for the
+    # monitor). status=OK on a clean finish, Failure when the crawl was
+    # aborted. Invariant (the entry hub is structural, never counted):
+    # retrieved = published + discarded + browser_failed + llm_failed.
+    end_ts = time.time()
+    if monitor_logger :
+        await monitor_logger.emit("run_summary", "OK" if error_code == 0 else "Failure",
+                                  doc_url=url_string,
+                                  fields={ "start_ts"        : run_start_ts,
+                                           "end_ts"          : end_ts,
+                                           "duration_s"      : round(end_ts - run_start_ts, 1),
+                                           "retrieved"       : state["pages_saved"][0] + state["pages_discarded"][0]
+                                                               + state["browser_failures"][0] + state["llm_failed"][0],
+                                           "browser_failed"  : state["browser_failures"][0],
+                                           "llm_failed"      : state["llm_failed"][0],
+                                           "discarded"       : state["pages_discarded"][0],
+                                           "published"       : state["pages_saved"][0],
+                                           "skipped_visited" : state["skipped_visited"][0],
+                                           "error_code"      : error_code })
+
     return error_code
 
 
 async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness_max : int = 3, pages_max :int = -1, retries_max : int = 3,
-                                  html_folder_name : str = "./html/", rabbit_host : str = "localhost", rabbit_port : int = 5672,
-                                  redis_host : str = "localhost", redis_port : int = 6379) :
+                                  html_folder_name : str = "./html/", rabbit_host : str = "rabbitmq", rabbit_port : int = 5672,
+                                  redis_host : str = "redis", redis_port : int = 6379) :
     """
     Main orchestration function: wires all subsystems and runs the crawler.
     Specialized clone of run_stealth_graph (crawler_agent.py) - the LLM is
@@ -861,9 +904,20 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
         pages_max (int, default=-1): Maximum stories to save (-1 = unlimited).
         retries_max (int, default=3): Maximum refetch attempts for empty page content.
         html_folder_name (str, default=./html/): Root folder for the archives.
-        rabbit_host (str, default=localhost): RabbitMQ server hostname.
+        rabbit_host (str, default=rabbitmq): RabbitMQ server hostname (the
+            docker-compose service name: the broker is not reachable on
+            localhost from inside the app container). The credentials are
+            composed from the per-user ~/app.conf base pair by
+            app_conf.read_app_credentials(service="crawler").
         rabbit_port (int, default=5672): RabbitMQ AMQP port.
-        redis_host (str, default=localhost): Redis server hostname.
+        redis_host (str, default=redis): Redis server hostname (the
+            docker-compose service name: the server is not reachable on
+            localhost from inside the app container). The credentials are the
+            dedicated per-user Redis account (${USERNAME}_redis /
+            ${SSH_PASSWORD}_redis), composed from the per-user ~/app.conf base
+            pair by app_conf.read_app_credentials(service="redis") (provisioned
+            by docker/init_redis.sh) - the same per-service scheme as the
+            RabbitMQ role users.
         redis_port (int, default=6379): Redis server port.
 
     DEBUG MODE:
@@ -889,11 +943,6 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
     if debug_mode :
         logger.info("DEBUG MODE. RabbitMQ/Redis clients run readonly: no data is pushed into the real pipelines.")
 
-    # Pipeline monitor: probe the local monitor server once at start - the
-    # stage events are reported to it while it is up and skipped otherwise
-    # (monitor_logger is None when the monitor is unavailable).
-    monitor_logger = MonitorLogger.connect("crawler_agent_yahoo")
-
     # Start MCP server
     async with StealthMCPManager(logger) as mcp_manager :
         mcp_err_code = await mcp_manager.connect()
@@ -906,20 +955,26 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
             logger.error(f"Failed to create a managed browser: {mcp_manager.ERROR_MCP_CODES_WORDS[mcp_err_code]}")
             return 1
 
-        # Plug-in the tools-free LLM (the classifier is the only LLM user)
+        # Plug-in the tools-free LLM (the classifier is the only LLM user).
+        # The vLLM chat_template_kwargs ride in via extra_body: a per-call
+        # RunnableConfig is NOT forwarded to the OpenAI-compatible API by
+        # langchain_openai, so the thinking / reasoning-effort settings would
+        # otherwise silently never reach the server.
         llm_base = ChatOpenAI( base_url=f"{BASE_URL}/v1",
                                api_key=BASE_API_KEY,
                                model_name=MODEL_NAME,
                                max_tokens=LLM_MAX_OUTPUT_TOKENS,
-                               temperature=0.1,)
+                               temperature=0.1,
+                               extra_body={ "chat_template_kwargs" : { "enable_thinking" : True, "reasoning_effort" : "high" } },)
         # Test LLM connectivity with a simple ping. A completed ainvoke proves
         # the endpoint is reachable even if the visible content is empty (a
         # thinking-first model may answer in reasoning_content only); the
-        # model keeps its default thinking behavior for the ping.
-        try : # Request a minimal completion with a strict timeout
+        # LLM_PING_TIMEOUT_S window lets the ping queue behind in-flight
+        # generations on a busy server instead of failing a healthy-but-busy one.
+        try :
             response = await asyncio.wait_for(
                 llm_base.ainvoke("ping"),
-                timeout=30.0  # Define timeout value
+                timeout=LLM_PING_TIMEOUT_S  # Define timeout value
             )
             assert response is not None , "Failed to connect LLM!"
         except Exception as e :
@@ -927,19 +982,41 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
             return -1
 
         # Link RabbitMQ (readonly mode in DEBUG: buffered writes, the real
-        # queue is never touched)
+        # queue is never touched). The broker credentials are composed from
+        # the per-user ~/app.conf base pair (the Dockerfile-written file,
+        # shared with the stealth-browser MCP server config) and the agent
+        # name - the broker's dedicated "crawler" role user (provisioned by
+        # docker/init_rabbitmq.sh); the legacy crawler/crawler pair is only
+        # the fallback when the file is absent.
+        rabbit_username, rabbit_password = read_app_credentials(service="crawler", defaults=("crawler", "crawler"))
         async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
-                                  publish_queue_name="crawler_json_queue", receive_queue_name=None,
-                                  username="crawler", password="crawler",
+                                  publish_queue_name=CRAWLER_JSON_QUEUE, receive_queue_name=None,
+                                  username=rabbit_username, password=rabbit_password,
                                   readonly=debug_mode) as rabbit_manager:
             rabbit_err_code = await rabbit_manager.connect()
             if rabbit_err_code:
                 logger.error(f"Failed to connect RabbitMQ at host {rabbit_manager.host} port {rabbit_manager.port}")
                 return 1
 
-            # Connect to RedisDB (readonly mode in DEBUG: the visited set is
-            # buffered in memory, the real Redis set is never touched)
-            async with RedisDBClient(host=redis_host, port=redis_port, db=0, readonly=debug_mode) as redis_manager:
+            # Pipeline monitor: bind the logger to the connected client -
+            # the terminal document events and the run summary are
+            # published to the broker's monitor_json_queue on this role
+            # user (the queue buffers while the monitor is down, so a down
+            # monitor no longer matters to the agent; in DEBUG mode the
+            # client buffers the events in memory).
+            monitor_logger = MonitorLogger.connect("crawler_agent_yahoo", rabbit_manager)
+
+            # Connect to RedisDB (readonly mode in DEBUG: the visited URLs are
+            # buffered in memory, the real Redis keyspace is never touched). The
+            # server credentials are the dedicated per-user Redis account
+            # (${USERNAME}_redis / ${SSH_PASSWORD}_redis), composed from the
+            # per-user ~/app.conf base pair by app_conf.read_app_credentials
+            # (provisioned by docker/init_redis.sh) - the same per-service
+            # scheme as the RabbitMQ role users above.
+            redis_username, redis_password = read_app_credentials(service="redis")
+            async with RedisDBClient(host=redis_host, port=redis_port, db=0,
+                                     username=redis_username, password=redis_password,
+                                     readonly=debug_mode) as redis_manager:
                 redis_err_code = await redis_manager.connect()
                 if redis_err_code:
                     logger.error(f"Failed to connect RedisDB at host {redis_manager.host} port {redis_manager.port}")
@@ -968,9 +1045,9 @@ if __name__ == "__main__":
         -f/--html_folder_name  (str, default=./html/) Folder for the downloaded html files.
         -n/--pages_max         (int, default=-1) Maximal number of stories to extract.
         -m/--retries_max       (int, default=3)  Maximal number of refetch attempts for empty page content.
-        -bh/--rabbit_host      (str, default=localhost) RabbitMQ host.
+        -bh/--rabbit_host      (str, default=rabbitmq) RabbitMQ host.
         -bp/--rabbit_port      (int, default=5672) RabbitMQ AMQP port.
-        -rh/--redis_host       (str, default=localhost) RedisDB host.
+        -rh/--redis_host       (str, default=redis) RedisDB host.
         -rp/--redis_port       (int, default=6379) RedisDB port.
     """
     import argparse
@@ -981,9 +1058,9 @@ if __name__ == "__main__":
     parser.add_argument("--html_folder_name", "-f", type=str, default="./html/",                       dest="html_folder_name",  help="Name of the folder for storing downloaded html files.")
     parser.add_argument("--pages_max",        "-n", type=int, default=-1,                              dest="pages_max",         help="Maximal number of stories to extract.")
     parser.add_argument("--retries_max",      "-m", type=int, default=1,                               dest="retries_max",       help="Maximal number of refetch attempts for empty page content.")
-    parser.add_argument("--rabbit_host",     "-bh", type=str, default="localhost",                     dest="rabbit_host",       help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",     "-bh", type=str, default="rabbitmq",                      dest="rabbit_host",       help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",     "-bp", type=int, default=5672,                            dest="rabbit_port",       help="RabbitMQ AMQP port.")
-    parser.add_argument("--redis_host",      "-rh", type=str, default="localhost",                     dest="redis_host",        help="RedisDB host.")
+    parser.add_argument("--redis_host",      "-rh", type=str, default="redis",                         dest="redis_host",        help="RedisDB host.")
     parser.add_argument("--redis_port",      "-rp", type=int, default=6379,                            dest="redis_port",        help="RedisDB port.")
     args = parser.parse_args()
 

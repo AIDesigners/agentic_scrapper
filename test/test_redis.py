@@ -1,8 +1,24 @@
 """
-Unit tests for read-only (debug) mode of Redis client.
+Unit tests for the Redis client in read-only (debug) and production mode.
 
-This module tests the RedisDBClient in read-only/debug mode to ensure it
-correctly buffers writes in internal storage while reading from real Redis.
+This module tests the RedisDBClient against a real (password-protected,
+ACL-restricted) Redis server:
+  * readonly/debug mode - reads check Redis while writes are buffered in
+    internal storage (the server is never modified);
+  * production mode - the visited URLs are stored as per-URL STRING keys in
+    the crawler_visited_urls: namespace (atomic SET ... NX), checked with
+    EXISTS and enumerated with SCAN (the dedicated per-user account is
+    ACL-restricted to @string + exists/del/scan/ttl/expire - no @set commands).
+
+The server / credentials mirror the compose stack: from inside the app
+container the server lives on the "redis" service name (override with
+REDIS_HOST, e.g. "localhost", when running the suite on the host machine),
+and the client authenticates as the dedicated per-user Redis account
+(${USERNAME}_redis / ${SSH_PASSWORD}_redis) composed by
+app_conf.read_app_credentials(service="redis").
+
+The tests run in an ISOLATED scratch DB (REDIS_DB, default 15) so they never
+touch the production db=0 keyspace the crawler uses.
 """
 
 import pytest
@@ -12,13 +28,50 @@ import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from redis_driver import RedisDBClient
+from app_conf import read_app_credentials
+
+# The compose-stack redis server: from inside the app container it lives on the
+# "redis" service name (override with REDIS_HOST, e.g. "localhost", when running
+# the suite on the host machine). The client authenticates as the dedicated
+# per-user Redis account (${USERNAME}_redis / ${SSH_PASSWORD}_redis), composed
+# from the per-user app.conf base pair by docker/init_redis.sh's provisioning
+# scheme - the same per-service scheme as the RabbitMQ role users.
+REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", 6379))
+# Isolated scratch DB for the tests: they never touch the production db=0
+# keyspace (where the crawler's real visited-URL set lives), so a test run
+# cannot wipe crawl state. Overridable via REDIS_DB.
+REDIS_DB = int(os.environ.get("REDIS_DB", 15))
+REDIS_TEST_USER, REDIS_TEST_PASS = read_app_credentials(service="redis")
+# The crawler_visited_urls namespace of RedisDBClient (the keys the tests
+# create and the cleanup helper purges).
+REDIS_KEY_PREFIX = RedisDBClient.CRAWLER_VISITED_URLS
+REDIS_SEED_KEY = f"{REDIS_KEY_PREFIX}:__init__"
+
+
+def make_client(**kwargs) -> RedisDBClient:
+    """A RedisDBClient bound to the compose-stack redis server and the dedicated
+    per-user account (the kwargs override the defaults)."""
+    kwargs.setdefault("host", REDIS_HOST)
+    kwargs.setdefault("port", REDIS_PORT)
+    kwargs.setdefault("db", REDIS_DB)
+    kwargs.setdefault("username", REDIS_TEST_USER)
+    kwargs.setdefault("password", REDIS_TEST_PASS)
+    return RedisDBClient(**kwargs)
 
 
 @pytest.mark.asyncio
 async def _cleanup_redis_test_data():
     import redis.asyncio as redis
-    c = await redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
-    await c.flushdb()
+    c = await redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB,
+                          username=REDIS_TEST_USER, password=REDIS_TEST_PASS,
+                          decode_responses=True)
+    # Targeted purge of the crawler_visited_urls namespace (NOT FLUSHDB - the
+    # dedicated account has no FLUSHDB permission, and the __init__ seed marker
+    # is left untouched).
+    async for key in c.scan_iter(match=f"{REDIS_KEY_PREFIX}:*", count=1000):
+        if key != REDIS_SEED_KEY:
+            await c.delete(key)
     await c.aclose()
 
 
@@ -27,7 +80,7 @@ class TestRedisDBClientReadonly:
 
     @pytest.mark.asyncio
     async def test_connect_and_close(self):
-        client = RedisDBClient(readonly=True)
+        client = make_client(readonly=True)
         result = await client.connect()
         assert result == 0
         assert client._connected
@@ -37,7 +90,8 @@ class TestRedisDBClientReadonly:
 
     @pytest.mark.asyncio
     async def test_check_and_add_new_url(self):
-        client = RedisDBClient(readonly=True)
+        await _cleanup_redis_test_data()
+        client = make_client(readonly=True)
         await client.connect()
 
         result = await client.check_and_add("https://example.com")
@@ -51,7 +105,7 @@ class TestRedisDBClientReadonly:
     @pytest.mark.asyncio
     async def test_check_does_not_add_url(self):
         await _cleanup_redis_test_data()
-        client = RedisDBClient(readonly=True)
+        client = make_client(readonly=True)
         await client.connect()
 
         result = await client.check_only("https://check_test.com")
@@ -71,7 +125,7 @@ class TestRedisDBClientReadonly:
     @pytest.mark.asyncio
     async def test_multiple_urls(self):
         await _cleanup_redis_test_data()
-        client = RedisDBClient(readonly=True)
+        client = make_client(readonly=True)
         await client.connect()
 
         urls = [
@@ -91,7 +145,8 @@ class TestRedisDBClientReadonly:
 
     @pytest.mark.asyncio
     async def test_context_manager(self):
-        async with RedisDBClient(readonly=True) as client:
+        await _cleanup_redis_test_data()
+        async with make_client(readonly=True) as client:
             await client.connect()
             assert client._connected
             result = await client.check_and_add("https://test.com")
@@ -107,7 +162,7 @@ class TestRedisDBClientReadonly:
 
     @pytest.mark.asyncio
     async def test_restart(self):
-        client = RedisDBClient(readonly=True)
+        client = make_client(readonly=True)
         result = await client.connect()
         assert result == 0
         assert client._connected
@@ -121,7 +176,7 @@ class TestRedisDBClientReadonly:
     @pytest.mark.asyncio
     async def test_get_visited_urls(self):
         await _cleanup_redis_test_data()
-        client = RedisDBClient(readonly=False)
+        client = make_client(readonly=False)
         await client.connect()
 
         urls = ["https://a.com", "https://b.com"]
@@ -141,9 +196,9 @@ class TestRedisDBClientProduction:
 
     @pytest.mark.asyncio
     async def test_check_and_add_writes_to_redis(self):
-        """Verify that production mode uses atomic SADD."""
+        """Verify that production mode uses the atomic SET <key> 1 NX."""
         await _cleanup_redis_test_data()
-        client = RedisDBClient(readonly=False)
+        client = make_client(readonly=False)
         await client.connect()
 
         test_url = "https://atomic_test_production.com"
@@ -164,9 +219,9 @@ class TestRedisDBClientProduction:
 
     @pytest.mark.asyncio
     async def test_check_is_read_only(self):
-        """Verify that check() is a pure read and does not modify the set."""
+        """Verify that check_only() is a pure read and does not add the URL."""
         await _cleanup_redis_test_data()
-        client = RedisDBClient(readonly=False)
+        client = make_client(readonly=False)
         await client.connect()
 
         test_url = "https://check_no_write.com"
@@ -174,7 +229,7 @@ class TestRedisDBClientProduction:
         assert result == 0, "New URL must return 0"
 
         count = await client.get_visited_count()
-        assert count == 0, "check() must not add the URL to Redis"
+        assert count == 0, "check_only() must not add the URL to Redis"
 
         result = await client.check_and_add(test_url)
         assert result == 1
@@ -189,15 +244,18 @@ class TestRedisDBClientProduction:
     async def test_readonly_does_not_write_to_redis(self):
         """Verify that readonly mode does NOT write to Redis."""
         await _cleanup_redis_test_data()
-        client = RedisDBClient(readonly=True)
+        client = make_client(readonly=True)
         await client.connect()
 
         test_url = "https://readonly_test_no_write.com"
         result = await client.check_and_add(test_url)
         assert result == 1
 
-        redis_count = await client._client.scard(RedisDBClient.CRAWLER_VISITED_URLS)
-        assert redis_count == 0, "Redis must remain unchanged in readonly mode"
+        # The per-URL key must NOT exist in Redis (readonly buffers writes).
+        # SCARD is not available (the account is @string-only), so probe the
+        # namespaced key with EXISTS instead.
+        redis_exists = await client._client.exists(f"{RedisDBClient.CRAWLER_VISITED_URLS}:{test_url}")
+        assert redis_exists == 0, "Redis must remain unchanged in readonly mode"
 
         assert test_url in client._visited_urls
 
