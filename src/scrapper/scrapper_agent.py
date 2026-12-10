@@ -136,7 +136,7 @@ if DEBUG:
 # Import the unified client with readonly support
 # This module was moved to the src/ directory root; it is importable
 # thanks to the sys.path insertion above.
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, read_app_conf_credentials
 from monitor_server import MonitorLogger
 
 # The RabbitMQ queues of the pipeline (see the data flow above):
@@ -1222,7 +1222,7 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
 
 
 async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
-                            rabbit_host : str = "localhost", rabbit_port : int = 5672) :
+                            rabbit_host : str = "rabbitmq", rabbit_port : int = 5672) :
     # ------------------------------------------------------------------
     # System bootstrap. Workflow:
     #   1. Plug in the LLM base (OpenAI-compatible vLLM endpoint) with tool
@@ -1307,9 +1307,14 @@ async def run_stealth_graph(pages_max : int = -1, retries_max : int = 3,
         # LLM calls - so the broker only times out a truly frozen worker, whose
         # in-flight message is requeued and the channel re-opened on the next
         # pull; raise the value if a processing cycle may outlive the window.
+        # The broker credentials come from the per-user ~/app.conf (the
+        # Dockerfile-written file carrying the broker-provisioning USERNAME /
+        # SSH_PASSWORD pair); the legacy scrapper/scrapper pair is only the
+        # fallback when the file is absent.
+        rabbit_username, rabbit_password = read_app_conf_credentials(defaults=("scrapper", "scrapper"))
         async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
                                   publish_queue_name=PROCESSED_STORY_QUEUE, receive_queue_name=CRAWLER_JSON_QUEUE,
-                                  username="scrapper", password="scrapper",
+                                  username=rabbit_username, password=rabbit_password,
                                   heartbeat=int(os.environ.get("RABBIT_HEARTBEAT", "300"))) as rabbit_manager :
             rabbit_err_code = await rabbit_manager.connect()
             if rabbit_err_code:
@@ -1342,7 +1347,7 @@ if __name__ == "__main__":
 
     parser.add_argument("--pages_max",         "-n",   type=int,  default=-1,           dest="pages_max",         help="Maximal number of pages to extract.")
     parser.add_argument("--retries_max",       "-m",   type=int,  default=3,            dest="retries_max",       help="Maximal number of extraction attempts (each attempt: processor -> deterministic audit -> LLM audit; the LLM audit verdict is terminal).")
-    parser.add_argument("--rabbit_host",       "-bh",  type=str,  default="localhost",  dest="rabbit_host",       help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",       "-bh",  type=str,  default="rabbitmq",   dest="rabbit_host",       help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",       "-bp",  type=int,  default=5672,        dest="rabbit_port",       help="RabbitMQ port.")
     args = parser.parse_args()
 

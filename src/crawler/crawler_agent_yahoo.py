@@ -84,10 +84,10 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import SystemMessage, AIMessage, HumanMessage, RemoveMessage
 from langgraph.graph import StateGraph, START, END
 
-from web_tools import clean_dom, BrowserProxy, StealthMCPManager
+from web_tools import BrowserProxy, StealthMCPManager
 from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME
 
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, read_app_conf_credentials
 from redis_driver import RedisDBClient
 from monitor_server import MonitorLogger
 
@@ -845,8 +845,8 @@ async def run_agentic_crawler_yahoo(url_string : str, mcp_manager : StealthMCPMa
 
 
 async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness_max : int = 3, pages_max :int = -1, retries_max : int = 3,
-                                  html_folder_name : str = "./html/", rabbit_host : str = "localhost", rabbit_port : int = 5672,
-                                  redis_host : str = "localhost", redis_port : int = 6379) :
+                                  html_folder_name : str = "./html/", rabbit_host : str = "rabbitmq", rabbit_port : int = 5672,
+                                  redis_host : str = "redis", redis_port : int = 6379) :
     """
     Main orchestration function: wires all subsystems and runs the crawler.
     Specialized clone of run_stealth_graph (crawler_agent.py) - the LLM is
@@ -861,9 +861,14 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
         pages_max (int, default=-1): Maximum stories to save (-1 = unlimited).
         retries_max (int, default=3): Maximum refetch attempts for empty page content.
         html_folder_name (str, default=./html/): Root folder for the archives.
-        rabbit_host (str, default=localhost): RabbitMQ server hostname.
+        rabbit_host (str, default=rabbitmq): RabbitMQ server hostname (the
+            docker-compose service name: the broker is not reachable on
+            localhost from inside the app container). The credentials are
+            read from the per-user ~/app.conf (read_app_conf_credentials).
         rabbit_port (int, default=5672): RabbitMQ AMQP port.
-        redis_host (str, default=localhost): Redis server hostname.
+        redis_host (str, default=redis): Redis server hostname (the
+            docker-compose service name: the server is not reachable on
+            localhost from inside the app container).
         redis_port (int, default=6379): Redis server port.
 
     DEBUG MODE:
@@ -927,10 +932,14 @@ async def run_stealth_graph_yahoo(url_string : str = DEFAULT_ENTRY_URL, deepness
             return -1
 
         # Link RabbitMQ (readonly mode in DEBUG: buffered writes, the real
-        # queue is never touched)
+        # queue is never touched). The broker credentials come from the
+        # per-user ~/app.conf (the Dockerfile-written file carrying the
+        # broker-provisioning USERNAME / SSH_PASSWORD pair); the legacy
+        # crawler/crawler pair is only the fallback when the file is absent.
+        rabbit_username, rabbit_password = read_app_conf_credentials()
         async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
                                   publish_queue_name="crawler_json_queue", receive_queue_name=None,
-                                  username="crawler", password="crawler",
+                                  username=rabbit_username, password=rabbit_password,
                                   readonly=debug_mode) as rabbit_manager:
             rabbit_err_code = await rabbit_manager.connect()
             if rabbit_err_code:
@@ -968,9 +977,9 @@ if __name__ == "__main__":
         -f/--html_folder_name  (str, default=./html/) Folder for the downloaded html files.
         -n/--pages_max         (int, default=-1) Maximal number of stories to extract.
         -m/--retries_max       (int, default=3)  Maximal number of refetch attempts for empty page content.
-        -bh/--rabbit_host      (str, default=localhost) RabbitMQ host.
+        -bh/--rabbit_host      (str, default=rabbitmq) RabbitMQ host.
         -bp/--rabbit_port      (int, default=5672) RabbitMQ AMQP port.
-        -rh/--redis_host       (str, default=localhost) RedisDB host.
+        -rh/--redis_host       (str, default=redis) RedisDB host.
         -rp/--redis_port       (int, default=6379) RedisDB port.
     """
     import argparse
@@ -981,9 +990,9 @@ if __name__ == "__main__":
     parser.add_argument("--html_folder_name", "-f", type=str, default="./html/",                       dest="html_folder_name",  help="Name of the folder for storing downloaded html files.")
     parser.add_argument("--pages_max",        "-n", type=int, default=-1,                              dest="pages_max",         help="Maximal number of stories to extract.")
     parser.add_argument("--retries_max",      "-m", type=int, default=1,                               dest="retries_max",       help="Maximal number of refetch attempts for empty page content.")
-    parser.add_argument("--rabbit_host",     "-bh", type=str, default="localhost",                     dest="rabbit_host",       help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",     "-bh", type=str, default="rabbitmq",                      dest="rabbit_host",       help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",     "-bp", type=int, default=5672,                            dest="rabbit_port",       help="RabbitMQ AMQP port.")
-    parser.add_argument("--redis_host",      "-rh", type=str, default="localhost",                     dest="redis_host",        help="RedisDB host.")
+    parser.add_argument("--redis_host",      "-rh", type=str, default="redis",                         dest="redis_host",        help="RedisDB host.")
     parser.add_argument("--redis_port",      "-rp", type=int, default=6379,                            dest="redis_port",        help="RedisDB port.")
     args = parser.parse_args()
 

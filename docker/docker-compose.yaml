@@ -7,6 +7,7 @@ services:
         USERNAME: "${USERNAME}"
         USER_ID: "${USER_ID}"
         GROUP_ID: "${GROUP_ID}"
+        SSH_PASSWORD: "${SSH_PASSWORD}"
     entrypoint: ["/lib/systemd/systemd"]
     container_name: app
     hostname: app

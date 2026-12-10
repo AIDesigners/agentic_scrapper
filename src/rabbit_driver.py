@@ -62,6 +62,57 @@ console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
 
+# --- Broker credentials from the per-user app.conf ---------------------------
+# The docker-compose rabbitmq service is provisioned with
+# RABBITMQ_DEFAULT_USER=${USERNAME} / RABBITMQ_DEFAULT_PASS=${SSH_PASSWORD},
+# and the container Dockerfile writes exactly those two values into the
+# per-user JSON config file ~/app.conf (the "env" section, shared with the
+# stealth-browser MCP server config) - so that file is the single source of
+# truth for the broker credentials and the agents no longer hardcode them.
+# File selection mirrors StealthMCPManager.build_server_config(): the
+# STEALTH_MCP_CONFIG_FILE environment variable takes precedence, ~/app.conf
+# is the fallback.
+DEFAULT_RABBIT_USER = "crawler"
+DEFAULT_RABBIT_PASS = "crawler"
+ENV_CONFIG_FILE = "STEALTH_MCP_CONFIG_FILE"
+
+
+def read_app_conf_credentials(defaults: Tuple[str, str] = (DEFAULT_RABBIT_USER, DEFAULT_RABBIT_PASS)) -> Tuple[str, str]:
+    """
+    Read the RabbitMQ broker credentials (username / password) from the
+    per-user app.conf JSON config file.
+
+    See the note above: the broker is provisioned with the USERNAME /
+    SSH_PASSWORD pair that the container Dockerfile writes into ~/app.conf
+    (the "env" section, alongside the stealth-browser MCP settings), so the
+    file carries the exact broker credentials - a missing / invalid file (or
+    missing / empty USERNAME or SSH_PASSWORD keys) is not fatal: the
+    `defaults` pair is returned instead (a warning is logged), so each agent
+    keeps its own legacy fallback.
+
+    Args:
+        defaults (Tuple[str, str]): The (username, password) pair returned
+            when the file is unusable or lacks a credential key.
+    Returns:
+        Tuple[str, str]: The (username, password) broker credentials.
+    """
+    import os
+    fname = os.getenv(ENV_CONFIG_FILE, "").strip() or os.path.expanduser("~/app.conf")
+    try :
+        with open(fname, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        env = data.get("env") if isinstance(data, dict) else None
+        if isinstance(env, dict) :
+            user = str(env.get("USERNAME", "")).strip()
+            pw = str(env.get("SSH_PASSWORD", "")).strip()
+            if user and pw :
+                return user, pw
+        logger.warning(f"RabbitMQ credentials: {fname} lacks env.USERNAME / env.SSH_PASSWORD - falling back to the defaults")
+    except (OSError, ValueError) as e :
+        logger.warning(f"RabbitMQ credentials: {fname} not usable ({e}) - falling back to the defaults")
+    return defaults
+
+
 class RabbitMQClient:
     """
     Unified RabbitMQ client that always connects to a real RabbitMQ server.

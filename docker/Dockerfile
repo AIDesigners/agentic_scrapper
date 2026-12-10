@@ -3,6 +3,7 @@ FROM ubuntu:26.04
 ARG USERNAME
 ARG USER_ID
 ARG GROUP_ID
+ARG SSH_PASSWORD
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -16,6 +17,7 @@ RUN apt-get update && apt-get install -y \
     mc \
     screen \
     tmux \
+    locales \
     htop \
     nano \
     vim \
@@ -57,11 +59,29 @@ RUN apt-get update && apt-get install -y \
     fonts-noto-color-emoji \
     && apt-get clean
 
+
 #
-# code-server
+# Python packages
 #
 
-RUN curl -fsSL https://code-server.dev/install.sh | sh
+RUN python3 -m pip install \
+    --break-system-packages \
+    --ignore-installed \
+    aio-pika \
+    asyncpg \
+    pgvector \
+    redis \
+    psycopg[binary] \
+    httpx \
+    pandas \
+    pydantic \
+    pydantic-settings \
+    langchain \
+    langchain-core \
+    langchain-community \
+    langchain-openai \
+    langgraph
+
 
 #
 # SSH setup
@@ -96,27 +116,6 @@ RUN chmod 755 /chromium-profile
 RUN mkdir -p /storage
 RUN chown -R ${USERNAME}:${GROUP_ID} /storage
 
-#
-# Python packages
-#
-
-RUN python3 -m pip install \
-    --break-system-packages \
-    --ignore-installed \
-    aio-pika \
-    asyncpg \
-    pgvector \
-    redis \
-    psycopg[binary] \
-    httpx \
-    pandas \
-    pydantic \
-    pydantic-settings \
-    langchain \
-    langchain-core \
-    langchain-community \
-    langchain-openai \
-    langgraph
 
 #
 # XFCE
@@ -162,6 +161,26 @@ RUN chmod +x /usr/local/bin/chromium
 # Add hardware acceleration in browser
 RUN usermod -aG video,render "${USERNAME}"
   
+
+#
+# code-server
+#
+
+RUN curl -fsSL https://code-server.dev/install.sh | sh
+
+# Pre-configure code-server password for the target user
+RUN mkdir -p /home/${USERNAME}/.config/code-server && \
+    printf "bind-addr: 0.0.0.0:8080\nauth: password\npassword: ${SSH_PASSWORD}\ncert: false\n" > /home/${USERNAME}/.config/code-server/config.yaml && \
+    chown -R ${USERNAME}:${GROUP_ID} /home/${USERNAME}/.config
+
+# Fix locale warnings in codeserver terminal
+RUN sed -i 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && \
+    locale-gen en_US.UTF-8
+
+ENV LANG=en_US.UTF-8
+ENV LC_ALL=en_US.UTF-8
+
+
 #
 # Runtime account
 #
@@ -183,6 +202,17 @@ RUN git clone https://github.com/vibheksoni/stealth-browser-mcp.git \
 
 
 #
+# Open code
+#
+RUN curl -fsSL https://opencode.ai/install | bash && \
+    echo 'export PATH="$HOME/.opencode/bin:$PATH"' >> ~/.bashrc
+
+RUN mkdir -p "/home/${USERNAME}/.bun-tmp" && \
+    echo "export BUN_TMPDIR=/home/${USERNAME}/.bun-tmp" >> "/home/${USERNAME}/.bashrc" && \
+    chown -R "${USERNAME}:${GROUP_ID}" "/home/${USERNAME}/.bun-tmp" "/home/${USERNAME}/.bashrc"
+
+
+#
 # Workdir sets
 #
 
@@ -190,7 +220,23 @@ WORKDIR /storage
 
 USER root
 
-RUN chown -R ${USERNAME}:${GROUP_ID} /storage
+RUN cat << _EOF_ > /home/${USERNAME}/app.conf
+{
+    "transport": "stdio",
+    "command": "/home/${USERNAME}/.local/bin/stealth-browser-mcp",
+    "args": [],
+    "env": {
+        "DISPLAY": ":1",
+        "STEALTH_BROWSER_EXECUTABLE": "/usr/local/bin/chromium",
+        "USERNAME": "${USERNAME}",
+        "SSH_PASSWORD": "${SSH_PASSWORD}"
+    }
+}
+_EOF_
+
+RUN chown -R ${USERNAME}:${GROUP_ID} /storage && \
+    chown -R ${USERNAME}:${GROUP_ID} /home/${USERNAME}/app.conf
+
 
 COPY start.sh /usr/local/bin/start.sh
 RUN chmod +x /usr/local/bin/start.sh

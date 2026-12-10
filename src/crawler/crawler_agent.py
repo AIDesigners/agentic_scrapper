@@ -36,7 +36,7 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.prebuilt import ToolNode, tools_condition
 
 
-from web_tools import clean_dom, BrowserProxy, StealthMCPManager
+from web_tools import BrowserProxy, StealthMCPManager
 from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME, LLM_BASE_CONTEXT_LEN, LLM_MAX_OUTPUT_TOKENS
 
 
@@ -77,7 +77,7 @@ if DEBUG:
 # Import the unified clients with mock support
 # These modules were moved to the src/ directory root; they are importable
 # thanks to the sys.path insertion above.
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, read_app_conf_credentials
 from redis_driver import RedisDBClient
 
 
@@ -179,7 +179,7 @@ async def run_agentic_crawler(url_string : str, mcp_manager : StealthMCPManager,
             1. If page_history is empty (new page):
                - Pop a URL from the URL stack
                - Navigate to the URL using MCP browser
-               - Fetch current browser state via BrowserProxy.get_content()
+               - Fetch the sanitized current browser state via BrowserProxy.get_sanitized_content()
             2. If page_history has items (retry mode):
                - Fetch latest browser state
                - Use LLM to analyze state and plan next action
@@ -219,7 +219,7 @@ async def run_agentic_crawler(url_string : str, mcp_manager : StealthMCPManager,
                     logger.info(f"NEW URL. Navigating to: {url}")
                     nav_res = await state["mcp_manager"].managed_browser.navigate(state["url_current"][0])
                     if nav_res is None :
-                        # A failed navigation would make get_content() return the
+                        # A failed navigation would make get_sanitized_content() return the
                         # PREVIOUS page's content: never trust it - skip to the next URL.
                         logger.warning(f"NAVIGATE FAILED, skipping URL: {url}")
                         continue
@@ -227,10 +227,10 @@ async def run_agentic_crawler(url_string : str, mcp_manager : StealthMCPManager,
                 else              :
                     logger.info(f"SKIPPED URL. Already visited: {url}")
         
-        # Fetch current browser state via BrowserProxy.get_content()
-        # (None on a transport-level failure - normalize to "" so len()/clean_dom() below are safe)
-        state["browser_state"][0] = await state["mcp_manager"].managed_browser.get_content() or ""
-        state["browser_state"][0] = clean_dom(state["browser_state"][0]) if len(state["browser_state"][0]) else ""
+        # Fetch the sanitized current browser state via BrowserProxy.get_sanitized_content()
+        # (in-browser JS DOM pruning: visibility-aware, drops hidden/ad elements;
+        # None on a transport-level failure - normalize to "")
+        state["browser_state"][0] = await state["mcp_manager"].managed_browser.get_sanitized_content() or ""
         if not len(state["browser_state"][0]) or state["retry_counter"][0] == state["retries_max"] :
             state["page_history"].clear()
             state["retry_counter"][0] = 0
@@ -330,6 +330,8 @@ async def run_agentic_crawler(url_string : str, mcp_manager : StealthMCPManager,
     async def page_classify_agent(state: AgenticState) -> None :
         """
         Page classification agent that categorizes visited web pages.
+        Precondition: the page_access loop has definitively terminated
+        (page_history empty, retry_counter 0) - asserted at entry below.
 
         This agent analyzes the current browser state to determine the page type and appropriate action.
         It classifies pages into three categories:
@@ -347,6 +349,13 @@ async def run_agentic_crawler(url_string : str, mcp_manager : StealthMCPManager,
         Returns:
             None (modifies state in-place by updating url stacks, page_history, etc.)
         """
+
+        # TERMINATION CONTRACT: the page_access LLM tool loop must have
+        # definitively terminated before any classification - every exit path
+        # of page_access_agent (ACCESS_OBTAINED, retry exhaustion, oversized
+        # skip) clears page_history and resets retry_counter; a non-empty loop
+        # state here means the loop leaked into classification - fail loudly.
+        assert not len(state["page_history"]) and not state["retry_counter"][0] , "page_access loop did not terminate: page_history / retry_counter must be empty before classification."
 
         # Use managed_browser proxy for cleaner and more robust browser interactions
         # (instance_id is injected by the proxy's direct session calls; transport
@@ -528,7 +537,7 @@ async def run_agentic_crawler(url_string : str, mcp_manager : StealthMCPManager,
 
 
 async def run_stealth_graph(url_string : str = "https://ca.finance.yahoo.com/", deepness_max : int = 2, pages_max :int = -1, retries_max : int = 3,
-                            html_folder_name : str = "./html/", rabbit_host : str = "localhost", rabbit_port : int = 5672, redis_host : str = "localhost", redis_port : int = 6379) :
+                            html_folder_name : str = "./html/", rabbit_host : str = "rabbitmq", rabbit_port : int = 5672, redis_host : str = "redis", redis_port : int = 6379) :
     """
     Main orchestration function that initializes all components and runs the crawler.
     
@@ -541,9 +550,14 @@ async def run_stealth_graph(url_string : str = "https://ca.finance.yahoo.com/", 
         deepness_max (int, default=2): Maximum tree depth for exploration.
         pages_max (int, default=-1): Maximum pages to visit (-1 = unlimited).
         retries_max (int, default=3): Maximum retry attempts for failed page access.
-        rabbit_host (str, default="localhost"): RabbitMQ server hostname.
+        rabbit_host (str, default="rabbitmq"): RabbitMQ server hostname (the
+            docker-compose service name: the broker is not reachable on
+            localhost from inside the app container). The credentials are
+            read from the per-user ~/app.conf (read_app_conf_credentials).
         rabbit_port (int, default=5672): RabbitMQ AMQP port.
-        redis_host (str, default="localhost"): Redis server hostname.
+        redis_host (str, default="redis"): Redis server hostname (the
+            docker-compose service name: the server is not reachable on
+            localhost from inside the app container).
         redis_port (int, default=6379): Redis server port.
         
     DEBUG MODE:
@@ -614,10 +628,14 @@ async def run_stealth_graph(url_string : str = "https://ca.finance.yahoo.com/", 
         # Get tools tokens number
         llm_tooks_tokens_num = await get_tools_tokens_length(json.dumps(llm_base_with_tools.kwargs.get("tools", [])))
 
-        # Link RabbitMQ 
+        # Link RabbitMQ. The broker credentials come from the per-user
+        # ~/app.conf (the Dockerfile-written file carrying the broker-
+        # provisioning USERNAME / SSH_PASSWORD pair); the legacy
+        # crawler/crawler pair is only the fallback when the file is absent.
+        rabbit_username, rabbit_password = read_app_conf_credentials()
         async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
                                   publish_queue_name="crawler_json_queue", receive_queue_name=None,
-                                  username="crawler", password="crawler") as rabbit_manager:
+                                  username=rabbit_username, password=rabbit_password) as rabbit_manager:
             rabbit_err_code = await rabbit_manager.connect()
             if rabbit_err_code:
                 logger.error(f"Failed to connect RabbitMQ at host {rabbit_manager.host} port {rabbit_manager.port}")
@@ -656,9 +674,9 @@ if __name__ == "__main__":
     parser.add_argument("--html_folder_name", "-f", type=str, default="./html/",                       dest="html_folder_name",  help="Name of the folder for storing downloaded html files.")
     parser.add_argument("--pages_max",        "-n", type=int, default=-1,                              dest="pages_max",         help="Maximal number of pages to extract.")
     parser.add_argument("--retries_max",      "-m", type=int, default=1,                               dest="retries_max",       help="Maximal number of pages to extract.")
-    parser.add_argument("--rabbit_host",     "-bh", type=str, default="localhost",                     dest="rabbit_host",       help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",     "-bh", type=str, default="rabbitmq",                      dest="rabbit_host",       help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",     "-bp", type=int, default=5672,                            dest="rabbit_port",       help="RabbitMQ port.")
-    parser.add_argument("--redis_host",      "-rh", type=str, default="localhost",                     dest="redis_host",        help="RedisDB host.")
+    parser.add_argument("--redis_host",      "-rh", type=str, default="redis",                         dest="redis_host",        help="RedisDB host.")
     parser.add_argument("--redis_port",      "-rp", type=int, default=6379,                            dest="redis_port",        help="RedisDB port.")
     args = parser.parse_args()
 

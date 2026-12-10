@@ -122,7 +122,7 @@ class BrowserProxy :
     # execute_script call (bypasses __call__ pre-flight probe, same retry /
     # reload contract as get_content).
     #
-    # Why this runs inside the browser instead of BeautifulSoup on raw HTML:
+    # Why this runs inside the browser instead of static HTML parsing:
     #   1. Live visibility: uses window.getComputedStyle(el) and
     #      getBoundingClientRect() to drop elements hidden via CSS classes or
     #      zero-sized containers, which static HTML parsing cannot see.
@@ -604,38 +604,105 @@ class StealthMCPManager:
     }
     ERROR_MCP_CODES_NUMS = {value: key for (key, value) in ERROR_MCP_CODES_WORDS.items()}
 
-    def __init__(self, logger: Optional[logging.Logger], folder: str = "/home/ayakovenko/nila/stealth-browser-mcp/") -> None:
+    #
+    # MCP server process configuration.
+    #
+    # The stealth-browser-mcp server (nodriver-based) is launched over stdio and
+    # locates the browser exclusively through the STEALTH_BROWSER_EXECUTABLE
+    # environment variable (see its platform_utils.check_browser_executable).
+    # The legacy CHROME_PATH / BROWSER_EXECUTABLE_PATH / PUPPETEER_EXECUTABLE_PATH
+    # variables are NOT read by the server and must not be set. Headless=False
+    # (headed) spawning additionally needs DISPLAY.
+    #
+    # The active setup lives in the per-user JSON config file ~/app.conf
+    # (DEFAULT_CONFIG_FILE = /home/<user>/app.conf), which the container
+    # Dockerfile writes at image build time - it carries the credentials too
+    # (USERNAME / SSH_PASSWORD in the env section, forwarded to the MCP
+    # server process environment). The STEALTH_MCP_CONFIG_FILE environment
+    # variable can point at an alternate file instead. Keys missing from the
+    # file fall back to the hardcoded defaults below.
+    DEFAULT_TRANSPORT = "stdio"
+    DEFAULT_COMMAND = "stealth-browser-mcp"
+    DEFAULT_ARGS: List[str] = []
+    DEFAULT_DISPLAY = ":1"
+    DEFAULT_BROWSER = "/usr/local/bin/chromium"
+    ENV_CONFIG_FILE = "STEALTH_MCP_CONFIG_FILE"
+    # Per-user config written by the container Dockerfile: /home/<user>/app.conf
+    DEFAULT_CONFIG_FILE = os.path.expanduser("~/app.conf")
+
+    def read_server_config(self, fname: str) -> Dict[str, Any]:
         """
-        Initialize the StealthMCPManager with default configuration.
-        Sets up the server configuration for connecting to the stealth-browser MCP server.
-        The configuration includes environment variables for Chrome/Chromium paths and
-        display settings for headless operation.
+        Read the stealth-browser MCP server configuration from a JSON file.
+        The file holds the "stealth-browser" server entry for
+        MultiServerMCPClient: transport / command / args / env. Missing keys
+        (or an unreadable / invalid file) fall back to the hardcoded class
+        defaults, so a partial file is valid and a missing file is not fatal.
         Args:
-            folder (str): Path to the stealth-browser-mcp installation directory.
-                Defaults to "/home/ayakovenko/nila/stealth-browser-mcp/".
-        Note:
-            The server_config dictionary is hardcoded for the specific stealth-browser
-            setup. It includes:
-            - transport: "stdio" for standard input/output communication
-            - command: Python interpreter path
-            - args: Server script path
-            - env: Environment variables for display and browser executable paths
+            fname (str): Path to the JSON config file.
+        Returns:
+            Dict[str, Any]: Merged server configuration:
+                {"transport": str, "command": str, "args": [str],
+                 "env": {"DISPLAY": str, "STEALTH_BROWSER_EXECUTABLE": str}}
+            Extra "env" keys present in the file (USERNAME / SSH_PASSWORD in
+            the Dockerfile-shipped ~/app.conf) are forwarded as-is.
+        """
+        config: Dict[str, Any] = {
+            "transport": self.DEFAULT_TRANSPORT,
+            "command": self.DEFAULT_COMMAND,
+            "args": list(self.DEFAULT_ARGS),
+            "env": {
+                "DISPLAY": self.DEFAULT_DISPLAY,
+                "STEALTH_BROWSER_EXECUTABLE": self.DEFAULT_BROWSER
+            }
+        }
+        try:
+            with open(fname, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            if self.logger is not None:
+                self.logger.warning(f"MCP server config file {fname} not usable ({e}); using defaults")
+            return config
+        if not isinstance(data, dict):
+            return config
+        if isinstance(data.get("transport"), str) and data["transport"].strip():
+            config["transport"] = data["transport"].strip()
+        if isinstance(data.get("command"), str) and data["command"].strip():
+            config["command"] = data["command"].strip()
+        if (isinstance(data.get("args"), list)
+                and all(isinstance(a, str) for a in data["args"])):
+            config["args"] = list(data["args"])
+        file_env = data.get("env")
+        if isinstance(file_env, dict):
+            config["env"].update({key: str(value) for key, value in file_env.items()})
+        return config
+
+    def build_server_config(self) -> Dict[str, Any]:
+        """
+        Build the MultiServerMCPClient server configuration.
+        Reads the JSON config file selected by STEALTH_MCP_CONFIG_FILE, or
+        the per-user ~/app.conf (Dockerfile-generated) when the variable is unset.
+        Returns:
+            Dict[str, Any]: server_config mapping for the "stealth-browser" server.
+        """
+        fname = os.getenv(self.ENV_CONFIG_FILE, "").strip() or self.DEFAULT_CONFIG_FILE
+        return {"stealth-browser": self.read_server_config(fname)}
+
+    def __init__(self, logger: Optional[logging.Logger], folder: Optional[str] = None) -> None:
+        """
+        Initialize the StealthMCPManager.
+        Sets up the server configuration for connecting to the stealth-browser
+        MCP server. The configuration is read from the per-user ~/app.conf
+        JSON config file (or STEALTH_MCP_CONFIG_FILE) -
+        see read_server_config() / build_server_config().
+        Args:
+            logger (logging.Logger): Optional logger for error reporting.
+            folder (Optional[str]): DEPRECATED - the old per-machine
+                stealth-browser-mcp checkout path. Kept only for signature
+                compatibility with existing call sites; ignored.
         """
         self.folder = folder
         self.logger = logger
-        self._server_config = {
-            "stealth-browser": {
-                "transport": "stdio",
-                "command": os.path.join(folder, "./bin/python3"),
-                "args": [os.path.join(folder, "./src/server.py")],
-                "env": {
-                    "DISPLAY": ":1",
-                    "CHROME_PATH": "/home/ayakovenko/nila/flatpak-chromium.bash",
-                    "BROWSER_EXECUTABLE_PATH": "/home/ayakovenko/nila/flatpak-chromium.bash",
-                    "PUPPETEER_EXECUTABLE_PATH": "/home/ayakovenko/nila/flatpak-chromium.bash"
-                }
-            }
-        }
+        self._server_config = self.build_server_config()
         # Type hints assumed from external imports like MultiServerMCPClient, BrowserProxy
         self._mcp_client = None
         self._mcp_session = None
@@ -831,44 +898,6 @@ class StealthMCPManager:
 
 
 #  ------------   U T I L I T Y   F U N C T I O N S   ------------ #
-
-from bs4 import BeautifulSoup
-import re
-
-# The routine from gemini, IDK how smart is it but it shrinks some content
-def clean_dom(raw_html : str) -> str:
-    if not raw_html : return "" # Empty DOM
-    soup = BeautifulSoup(raw_html, "html.parser")
-    # --- STEP 1: Remove "Invisible" Elements ---
-    # Removes elements hidden via inline styles
-    hidden_styles = ["display: none", "visibility: hidden", "display:none", "visibility:hidden"]
-    for tag in soup.find_all(True, style=True):
-        if any(style in tag['style'].lower() for style in hidden_styles):
-            tag.extract()
-    # --- STEP 2: Semantic Pruning (Keep only functional/readable tags) ---
-    # Only keep tags that contain actionable data for the agent
-    allowed_tags = ["h1", "h2", "h3", "h4", "p", "a", "button", "input", "select", "li", "table", "tr", "td", "th"]
-    # Create a new, minimal soup to hold only the pruned structure
-    pruned_soup = BeautifulSoup("<html><body></body></html>", "html.parser")
-    # Filter and append only allowed tags
-    for tag in soup.find_all(allowed_tags):
-        # We perform a small check to ensure we don't nest tags incorrectly
-        # (e.g., if we extract a <td>, we should ensure the parent structure is kept
-        # or simplified. For extreme shrinking, we keep only the leaf nodes)
-        pruned_soup.body.append(tag)
-    # --- Cleanup Attributes on remaining tags ---
-    allowed_attrs = ["id", "href", "name", "type", "value", "placeholder"]
-    for tag in pruned_soup.find_all(True):
-        attrs = list(tag.attrs.keys())
-        for attr in attrs:
-            if attr not in allowed_attrs and not attr.startswith("data-"):
-                del tag[attr]
-    # --- Final Formatting ---
-    cleaned_text = pruned_soup.prettify()
-    cleaned_text = re.sub(r'\n\s*\n', '\n', cleaned_text)
-    # Return
-    return cleaned_text
-
 
 import tldextract
 

@@ -27,7 +27,7 @@ import httpx
 # (pg_driver, rabbit_driver) can be imported as top-level modules.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from pg_driver import PostgresDBClient, ChunkRow
-from rabbit_driver import RabbitMQClient
+from rabbit_driver import RabbitMQClient, read_app_conf_credentials
 # The jina-v3 embedding servitor endpoint (the shared LLM config module -
 # the endpoint is configured in ONE place and the agent imports it).
 from llm_config import EMBEDDING_BASE_URL, EMBEDDING_API_KEY, EMBEDDING_MODEL_NAME, EMBEDDING_DIM
@@ -586,7 +586,7 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
 
 
 async def run_rag(docs_max : int = -1,
-                  rabbit_host : str = "localhost", rabbit_port : int = 5672,
+                  rabbit_host : str = "rabbitmq", rabbit_port : int = 5672,
                   pg_host : str = PG_HOST, pg_port : int = PG_PORT,
                   pg_dbname : str = PG_DBNAME, pg_user : str = PG_USER) -> int :
     """
@@ -687,10 +687,15 @@ async def run_rag(docs_max : int = -1,
 
             # Link RabbitMQ (the ingester is a pure consumer: it reads
             # the processed-stories queue and has no publish queue - the
-            # ragger user has read-only access to it).
+            # ragger user has read-only access to it). The broker
+            # credentials come from the per-user ~/app.conf (the
+            # Dockerfile-written file carrying the broker-provisioning
+            # USERNAME / SSH_PASSWORD pair); the legacy ragger/ragger pair
+            # is only the fallback when the file is absent.
+            rabbit_username, rabbit_password = read_app_conf_credentials(defaults=("ragger", "ragger"))
             async with RabbitMQClient(host=rabbit_host, port=rabbit_port,
                                       receive_queue_name=STORY_QUEUE_NAME,
-                                      username="ragger", password="ragger",
+                                      username=rabbit_username, password=rabbit_password,
                                       heartbeat=int(os.environ.get("RABBIT_HEARTBEAT", "300"))) as rabbit_manager :
                 rabbit_err_code = await rabbit_manager.connect()
                 if rabbit_err_code != 0 :
@@ -721,7 +726,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="The RAG ingester (scrapper_json_queue -> Postgres).")
 
     parser.add_argument("--docs_max",     "-n",  type=int,  default=-1,           dest="docs_max",        help="Maximal number of docs to index.")
-    parser.add_argument("--rabbit_host",  "-bh", type=str,  default="localhost",  dest="rabbit_host",     help="RabbitMQ host.")
+    parser.add_argument("--rabbit_host",  "-bh", type=str,  default="rabbitmq",   dest="rabbit_host",     help="RabbitMQ host.")
     parser.add_argument("--rabbit_port",  "-bp", type=int,  default=5672,         dest="rabbit_port",     help="RabbitMQ port.")
     parser.add_argument("--pg_host",                  type=str,  default=PG_HOST,            dest="pg_host",       help="Postgres host.")
     parser.add_argument("--pg_port",                  type=int,  default=PG_PORT,            dest="pg_port",       help="Postgres port.")
