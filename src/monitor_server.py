@@ -33,7 +33,7 @@ In-memory model:
   * the eviction priority queue - a heapq of hour epochs (lazy
       deletion) over the bucket dicts: hours older than
       RETENTION_SECONDS are popped and dropped (O(log n) per hour,
-      both on ingestion and by the 60s background task).
+      both on ingestion and by the consume loop's idle tick).
   * recent_issues - per-channel deques (maxlen 200) of the most recent
     warning / failure events with full context.
 
@@ -95,16 +95,20 @@ MONITOR_PORT = int(os.environ.get("MONITOR_PORT", "8009"))
 # over the broker's monitor_json_queue, not over HTTP).
 MONITOR_RABBIT_HOST = os.environ.get("MONITOR_RABBIT_HOST", "rabbitmq")
 MONITOR_RABBIT_PORT = int(os.environ.get("MONITOR_RABBIT_PORT", "5672"))
-# The consumer's broker-reconnect period and the empty-queue idle sleep.
+# The consumer's broker-reconnect period (the outer loop of _consume_loop,
+# when the broker itself is unreachable - a dead CHANNEL is handled
+# transparently inside the driver's blocking receive).
 CONSUME_RETRY_S = 5.0
-CONSUME_IDLE_SLEEP_S = 1.0
 # The retention window of the sliding window (7 days).
 RETENTION_SECONDS = 7 * 24 * 3600
 HOUR_SECONDS = 3600
 # The stats / charts timeline length (168 = 7 days of hours).
 STATS_HOURS = 168
-# The background task period (eviction, the chart refresh for an active
-# viewer, the snapshot-due check).
+# The consume loop's idle-tick period: the wait_timeout of the queue read
+# (the broker's push consumer wakes the receive instantly on a delivered
+# event; an idle of this length returns and the loop runs the tick - the
+# eviction, the chart refresh for an active viewer, the snapshot-due
+# check).
 EVICT_INTERVAL_S = 60.0
 # The snapshot period (seconds; also saved on shutdown).
 SNAPSHOT_INTERVAL_S = float(os.environ.get("MONITOR_SNAPSHOT_INTERVAL", "300"))
@@ -685,30 +689,24 @@ def create_app():
     # The queue-consumer state (shared with /healthz and /api/stats).
     consumer_state = {"state": "down"}
 
-    async def _background_loop() -> None:
-        """The 60s tick: the eviction, the chart refresh (only while a
-        viewer was active in the last VIEWER_WINDOW_S), the snapshot-due
-        check."""
-        global _last_snapshot_at
-        while True:
-            await asyncio.sleep(EVICT_INTERVAL_S)
-            now = time.time()
-            evict(now)
-            if now - _viewer["last"] < VIEWER_WINDOW_S:
-                await asyncio.to_thread(render_charts, 24)
-                await asyncio.to_thread(render_charts, 168)
-            if now - _last_snapshot_at >= SNAPSHOT_INTERVAL_S:
-                _last_snapshot_at = now
-                save_snapshot()
-
     async def _consume_loop(rabbit, cs: dict) -> None:
         """The queue consumer: connect (retrying until the broker is
-        up), then pull / ingest / acknowledge forever; a dead channel
-        or a failed fetch breaks to the reconnect branch. EVERY event
-        is acknowledged after processing (or after counting a rejected
-        payload - undecodable JSON is acked by the driver itself as a
-        poison message) so the queue always drains and a down monitor
-        merely delays the aggregation, never the agents."""
+        up), then wait on the queue with the PUSH consumer (the broker
+        delivers the events the moment they arrive - the receive HANGS
+        on the read, no polling) and settle EVERY event after ingestion
+        (or after counting a rejected payload - undecodable JSON is
+        acked by the driver itself as a poison message), so the queue
+        always drains and a down monitor merely delays the aggregation,
+        never the agents. The read carries wait_timeout=EVICT_INTERVAL_S:
+        an idle of that length returns (0, None) and the loop runs the
+        periodic tick (the eviction, the chart re-render for an active
+        viewer, the snapshot-due check - the work the separate 60s
+        background task used to own); a dead channel is transparently
+        reconnected by the driver (the receive re-establishes the push
+        consumer and keeps waiting). The snapshot-due check runs on every
+        event as well, so a busy queue never starves the snapshot."""
+        global _last_snapshot_at
+        last_tick = 0.0
         while True:
             if not rabbit.connected:
                 cs["state"] = "down"
@@ -721,7 +719,7 @@ def create_app():
             cs["state"] = "up"
             while rabbit.connected:
                 try:
-                    status, payload = await rabbit.receive_json()
+                    status, payload = await rabbit.receive_json(blocking=True, wait_timeout=EVICT_INTERVAL_S)
                 except Exception as e:
                     logger.warning(f"Monitor consumer: receive failed ({e.__class__.__name__}): {e}")
                     break
@@ -733,6 +731,11 @@ def create_app():
                         if not ok:
                             STATE.rejected += 1
                             logger.debug(f"Monitor event rejected: {reason}")
+                        # The snapshot-due check runs on every event too:
+                        # a busy queue (no idle tick) must not starve it.
+                        if now - _last_snapshot_at >= SNAPSHOT_INTERVAL_S:
+                            _last_snapshot_at = now
+                            save_snapshot()
                     except Exception as e:
                         # An aggregation bug must never wedge the queue:
                         # count it and settle the message anyway.
@@ -740,7 +743,22 @@ def create_app():
                         logger.error(f"Monitor consumer: ingest crashed ({e.__class__.__name__}): {e}")
                     await rabbit.ack_pending()
                 elif status == 0:
-                    await asyncio.sleep(CONSUME_IDLE_SLEEP_S)
+                    # The idle wait timed out (no events for
+                    # EVICT_INTERVAL_S): the periodic tick - the
+                    # eviction, the chart re-render while a viewer is
+                    # active, the snapshot-due check (time-guarded, so
+                    # it stays 60s-periodic even after a long ingest
+                    # burst).
+                    now = time.time()
+                    if now - last_tick >= EVICT_INTERVAL_S:
+                        last_tick = now
+                        evict(now)
+                        if now - _viewer["last"] < VIEWER_WINDOW_S:
+                            await asyncio.to_thread(render_charts, 24)
+                            await asyncio.to_thread(render_charts, 168)
+                        if now - _last_snapshot_at >= SNAPSHOT_INTERVAL_S:
+                            _last_snapshot_at = now
+                            save_snapshot()
                 else:
                     break  # -1: the fetch failed (the driver re-opened the channel if it could)
 
@@ -759,8 +777,7 @@ def create_app():
                                 receive_queue_name=MONITOR_JSON_QUEUE,
                                 username=rabbit_username, password=rabbit_password,
                                 readonly=False)
-        tasks = [asyncio.create_task(_background_loop()),
-                 asyncio.create_task(_consume_loop(rabbit, consumer_state))]
+        tasks = [asyncio.create_task(_consume_loop(rabbit, consumer_state))]
         logger.info(f"Monitor started (bind={MONITOR_HOST}:{MONITOR_PORT}, "
                     f"retention={RETENTION_SECONDS // 3600}h, snapshot={SNAPSHOT_PATH}, "
                     f"consumer={MONITOR_RABBIT_HOST}:{MONITOR_RABBIT_PORT} / {MONITOR_JSON_QUEUE})")

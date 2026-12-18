@@ -1,0 +1,120 @@
+#!/bin/bash
+# =====================================================================
+# run_crawler - the production launcher of the news crawler agent.
+# ---------------------------------------------------------------------
+# Launches the crawler agent with -n -1 (unlimited pages per run) N
+# times, sleeping SLEEP_S (default 600s = 10 min) between the runs.
+# N = -1 means the cycle runs forever - the production mode: each
+# relaunch gets a fresh browser / MCP session while the Redis
+# visited-URL set persists across the runs, so every cycle picks up
+# the new stories crawled in the meantime.
+#
+# Usage:
+#   ./run_crawler -n N [-s SLEEP_S] [-u URL] [-d DEPTH] [-f FOLDER]
+#                 [-m RETRIES] [-a {yahoo|generic}]
+#
+# Flags:
+#   -n/--runs N         REQUIRED: the number of crawler runs - a positive
+#                       integer (1, 2, 3, ...) or -1 (run forever).
+#                       Any other value (a missing -n, 0, another
+#                       negative number, a non-integer) is a hard error.
+#   -s/--sleep S        the sleep between the runs in seconds (default 600).
+#   -u/--url_string U   the entry point url
+#                       (default https://ca.finance.yahoo.com/).
+#   -d/--deepness_max D the exploration depth in hops (default 3).
+#   -f/--folder F       the html archive folder (default ./html/).
+#   -m/--retries_max R  the refetch retries for empty page content (default 1).
+#   -a/--agent A        the crawler agent: yahoo (the default,
+#                       crawler_agent_yahoo.py) or generic (crawler_agent.py).
+#
+# A non-zero exit code of a run is logged and the cycle CONTINUES (the
+# production daemon semantics: a transient browser / LLM failure must
+# not kill the whole production run).
+# =====================================================================
+set -u
+
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$0")" || exit 2
+cd ../.. || exit 2   # the repo root (the agent's relative paths: ./html, ./news)
+
+usage() {
+    sed -n '2,/^# ===*$/p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
+    exit 2
+}
+
+RUNS=""
+SLEEP_S=600
+URL="https://ca.finance.yahoo.com/"
+DEPTH=3
+FOLDER="./html/"
+RETRIES=1
+AGENT="yahoo"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--runs)         [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; RUNS="$2"; shift 2 ;;
+        -s|--sleep)        [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; SLEEP_S="$2"; shift 2 ;;
+        -u|--url_string)   [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; URL="$2"; shift 2 ;;
+        -d|--deepness_max) [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; DEPTH="$2"; shift 2 ;;
+        -f|--folder)       [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; FOLDER="$2"; shift 2 ;;
+        -m|--retries_max)  [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; RETRIES="$2"; shift 2 ;;
+        -a|--agent)        [[ $# -ge 2 ]] || { echo "run_crawler: ERROR: $1 needs a value" >&2; usage; }; AGENT="$2"; shift 2 ;;
+        -h|--help)         usage ;;
+        *) echo "run_crawler: ERROR: unknown flag: $1" >&2; usage ;;
+    esac
+done
+
+# --- -n is REQUIRED: a positive integer or exactly -1 (run forever) --
+if [[ -z "$RUNS" ]]; then
+    echo "run_crawler: ERROR: -n/--runs is REQUIRED (a positive integer or -1 = run forever)" >&2
+    usage
+fi
+if ! [[ "$RUNS" =~ ^-?[0-9]+$ ]]; then
+    echo "run_crawler: ERROR: -n must be an integer (got '$RUNS')" >&2
+    exit 2
+fi
+if ! { [[ "$RUNS" -gt 0 ]] || [[ "$RUNS" -eq -1 ]]; }; then
+    echo "run_crawler: ERROR: -n must be a positive number or -1 (infinite looping) (got '$RUNS')" >&2
+    exit 2
+fi
+for v in "SLEEP_S:$SLEEP_S" "DEPTH:$DEPTH" "RETRIES:$RETRIES"; do
+    name="${v%%:*}"; val="${v#*:}"
+    if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+        echo "run_crawler: ERROR: $name must be a non-negative integer (got '$val')" >&2
+        exit 2
+    fi
+done
+case "$AGENT" in
+    yahoo)   AGENT_SCRIPT="src/crawler/crawler_agent_yahoo.py" ;;
+    generic) AGENT_SCRIPT="src/crawler/crawler_agent.py" ;;
+    *) echo "run_crawler: ERROR: -a must be yahoo or generic (got '$AGENT')" >&2; exit 2 ;;
+esac
+
+trap 'echo "run_crawler: interrupted - stopping"; exit 130' INT
+trap 'echo "run_crawler: terminating - stopping"; exit 143' TERM
+
+run_no=0
+while :; do
+    run_no=$((run_no + 1))
+    if [[ "$RUNS" -lt 0 ]]; then
+        label="[run $run_no / -1 = forever]"
+    else
+        label="[run $run_no of $RUNS]"
+    fi
+    echo "run_crawler: $label starting $(date '+%Y-%m-%d %H:%M:%S')"
+    python3 "$AGENT_SCRIPT" -u "$URL" -d "$DEPTH" -f "$FOLDER" -n -1 -m "$RETRIES"
+    code=$?
+    echo "run_crawler: $label finished with exit code $code $(date '+%Y-%m-%d %H:%M:%S')"
+    if [[ "$code" -ne 0 ]]; then
+        echo "run_crawler: WARNING: the run failed (exit code $code) - continuing the cycle (production daemon semantics)" >&2
+    fi
+    if [[ "$RUNS" -ge 0 ]] && [[ "$run_no" -ge "$RUNS" ]]; then
+        echo "run_crawler: all $RUNS run(s) done."
+        break
+    fi
+    echo "run_crawler: sleeping ${SLEEP_S}s before the next run..."
+    sleep "$SLEEP_S" &
+    sleep_pid=$!
+    wait "$sleep_pid"   # let a SIGINT / SIGTERM interrupt the sleep
+done
+echo "run_crawler: stopped after $run_no run(s)."

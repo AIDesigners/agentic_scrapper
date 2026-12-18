@@ -11,9 +11,9 @@ import os
 
 
 #  ------------   B A S E   L L M   E N D P O I N T   ( v L L M ,   p o r t   8 0 0 0 )   ------------ #
-BASE_URL = "http://ifo4:8000"
+BASE_URL = "http://ifo3:8000" # "http://ifo4:8000"
 BASE_API_KEY = "alex_llm_qwen"
-MODEL_NAME = "unsloth/Qwen3.8-27B-NVFP4"
+MODEL_NAME = "qwen3.8-27b" # "unsloth/Qwen3.8-27B-NVFP4"
 # The servitor's launch command:
 #python3  -m vllm.entrypoints.openai.api_server --model unsloth/Qwen3.8-27B-NVFP4 --host 0.0.0.0 --port 8000 --api-key alex_llm_qwen \
 #        --max-model-len 163840 --kv-cache-dtype fp8 --gpu-memory-utilization 0.96 --max-num-seqs 1 --max-num-batched-tokens 8192    \
@@ -21,7 +21,7 @@ MODEL_NAME = "unsloth/Qwen3.8-27B-NVFP4"
 #        --enable-chunked-prefill --limit-mm-per-prompt '{"image": 0, "video": 0, "audio": 0}'
 # The shared context/output budgets of the base LLM (the Yahoo agent keeps
 # its own yahoo-specific pair in crawler_agent_yahoo.py).
-LLM_BASE_CONTEXT_LEN = 163840 # 131072 # 196608
+LLM_BASE_CONTEXT_LEN = 155,648 # 163840 # 131072 # 196608
 LLM_MAX_OUTPUT_TOKENS = 32768
 # --- LLM liveness tuning (env-overridable) ---
 # Busy vLLM (max-num-seqs 1) queues a request behind the in-flight
@@ -43,9 +43,9 @@ LLM_PING_TIMEOUT_S = float(os.environ.get("LLM_PING_TIMEOUT", "600"))
 # The perplexity servitor (a llama.cpp wrapper running a small model on
 # a dedicated host): the post-accept perplexity of a story is measured
 # against this model, not against the big base LLM.
-SERVITOR_BASE_URL = "http://ifo4:8002"
+SERVITOR_BASE_URL = "http://ifo3:8002" # "http://ifo4:8002"
 SERVITOR_API_KEY = "alex_llm_qwen"
-SERVITOR_MODEL_NAME = "qwen35-4b"
+SERVITOR_MODEL_NAME = "Qwen/Qwen3.5-4B" # "qwen35-4b"
 # The post-accept perplexity measurement (monitoring only) is a single
 # prompt-scoring pass over the whole story on the servitor's dedicated
 # host: 300s bounds a wedged servitor without queueing behind long
@@ -60,7 +60,7 @@ PERPLEXITY_TIMEOUT_S = 300.0
 # all the embedding model work (the story tokenization, the equal-size
 # windowing in the model's token space, the precomputed EMBEDDING_DIM-dim
 # chunk vectors) happens against this endpoint over HTTP.
-EMBEDDING_BASE_URL = "http://ifo4:8001"
+EMBEDDING_BASE_URL = "http://ifo3:8001" # "http://ifo4:8001"
 EMBEDDING_API_KEY = "alex_llm_qwen"
 EMBEDDING_MODEL_NAME = "jinaai/jina-embeddings-v3"
 EMBEDDING_DIM = 1024  # the model's embedding dimension (probe-confirmed)
