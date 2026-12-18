@@ -120,6 +120,13 @@ from monitor_server import MonitorLogger
 #       it out. Concurrent ingester runs are safe: the docs.file_name
 #       unique key + ON CONFLICT DO NOTHING index a story exactly
 #       once no matter how many runs see it.
+#
+# NOTE: PERMANENT MODE: -n -1 (docs_max < 0, production) runs the driver
+#       forever: the read HANGS on the queue (the broker's push consumer
+#       wakes the receive the moment a message arrives - no polling)
+#       instead of ending when the queue drains; a finite budget
+#       (-n N, N > 0) processes at most N docs and terminates when the
+#       budget is spent or the queue drains.
 # =====================================================================
 
 # --- The jina-v3 embedding servitor endpoint (EMBEDDING_BASE_URL /
@@ -428,9 +435,24 @@ async def run_rag_ingester(pg_client : PostgresDBClient, rabbit_manager : Rabbit
     # The loop (the driver's iter_queue_json) stops when the queue is
     # exhausted, the docs_max message budget is spent (checked before the
     # next pull, so nothing is left in flight at the stop), or (readonly)
-    # the queue cycles back to an already-seen file.
+    # the queue cycles back to an already-seen file. PERMANENT MODE
+    # (docs_max < 0, production): the queue exhaustion NEVER stops the
+    # loop - the read HANGS on the queue (the broker's push consumer
+    # wakes the receive the moment a message arrives - no polling) until
+    # the next message or the run is stopped (a SIGINT / crash leaves the
+    # in-flight message unacknowledged - the broker requeues it). A finite
+    # budget (docs_max >= 0) keeps the pull path: the agent processes
+    # what is queued and terminates when the budget is spent or the queue
+    # drains. Permanent mode: docs_max < 0 AND production (readonly/DEBUG
+    # stays a finite, repeatable test mode - it never blocks on the queue).
+    permanent = docs_max < 0 and not rabbit_manager.readonly
+    if permanent :
+        logger.info(f"PERMANENT MODE: the read hangs on {STORY_QUEUE_NAME} (the broker's push "
+                    f"consumer wakes it the moment a message arrives - no polling); the run ends "
+                    f"only when it is stopped (SIGINT).")
     async for message in rabbit_manager.iter_queue_json(queue_name=STORY_QUEUE_NAME,
-                                                        max_messages=docs_max) :
+                                                        max_messages=docs_max,
+                                                        block=permanent) :
         file_path = message.get("file_path")
         url = str(message.get("url", "")).strip()
         if not file_path :

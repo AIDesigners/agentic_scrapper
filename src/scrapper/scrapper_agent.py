@@ -89,6 +89,13 @@ from llm_config import BASE_URL, BASE_API_KEY, MODEL_NAME, LLM_BASE_CONTEXT_LEN,
 #       a non-destructive requeue of the head message. Many workers of the
 #       same consumer group may run in parallel on the same queue.
 #
+# NOTE: PERMANENT MODE: -n -1 (pages_max < 0, production) runs the driver
+#       forever: the read HANGS on the queue (the broker's push consumer
+#       wakes the receive the moment a message arrives - no polling)
+#       instead of ending when the queue drains; a finite budget
+#       (-n N, N > 0) processes at most N messages and terminates when
+#       the budget is spent or the queue drains.
+#
 # =====================================================================
 
 # Zero-width characters (BOM, ZWSP, ZWJ, ZWNJ, word joiner): the servitor
@@ -1049,10 +1056,25 @@ async def run_agentic_scraper(llm_base : ChatOpenAI, llm_servitor : httpx.AsyncC
     # driver's iter_queue_json) stops when the queue is exhausted, the
     # pages_max message budget is spent (checked before the next pull, so
     # nothing is left in flight at the stop), or (readonly) the queue cycles
-    # back to an already-seen file.
+    # back to an already-seen file. PERMANENT MODE (pages_max < 0,
+    # production): the queue exhaustion NEVER stops the loop - the read
+    # HANGS on the queue (the broker's push consumer wakes the receive the
+    # moment a message arrives - no polling) until the next message or the
+    # run is stopped (a SIGINT / crash leaves the in-flight message
+    # unacknowledged - the broker requeues it). A finite budget
+    # (pages_max >= 0) keeps the pull path: the agent processes what is
+    # queued and terminates when the budget is spent or the queue drains.
+    # Permanent mode: pages_max < 0 AND production (readonly/DEBUG stays a
+    # finite, repeatable test mode - it never blocks on the queue).
+    permanent = pages_max < 0 and not rabbit_manager.readonly
+    if permanent :
+        logger.info(f"PERMANENT MODE: the read hangs on {CRAWLER_JSON_QUEUE} (the broker's push "
+                    f"consumer wakes it the moment a message arrives - no polling); the run ends "
+                    f"only when it is stopped (SIGINT).")
     html_file_name = ""
     async for message in rabbit_manager.iter_queue_json(queue_name=CRAWLER_JSON_QUEUE,
-                                                        max_messages=pages_max) :
+                                                        max_messages=pages_max,
+                                                        block=permanent) :
         source_file_path = message.get("file_path")
         if not source_file_path :
             logger.error(f"Malformed queue message (no file_path): {message}")

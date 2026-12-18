@@ -126,3 +126,40 @@ password: "${SSH_PASSWORD}_monitor"
 read: monitor_json_queue
 write: none
 
+
+############################
+## PRODUCTION PROCESSES   ##
+############################
+
+The production pipeline runs as four permanent processes. Every agent is
+launched with -n -1; the driver then HANGS on its read queue (a true
+AMQP consumer - the broker's push consumer wakes the receive the moment
+a message arrives, no polling of the queue) instead of ending when the
+queue drains. A finite budget (-n N, N > 0) processes at most N messages
+and terminates when the budget is spent or the queue drains; the
+DEBUG/readonly test mode stays finite too and never blocks on the queue.
+
+# 1. The crawler cycle (src/crawler/run_crawler): relaunches the crawler
+#    agent with -n -1 (unlimited pages per run) and sleeps 10 minutes
+#    between the runs (a transient failure of a run is logged and the
+#    cycle continues). -n is REQUIRED: a positive integer (exactly N
+#    runs, then stop) or -1 (run forever):
+cd /app && ./src/crawler/run_crawler -n -1
+
+# 2. The scrapper (permanent): hangs on crawler_json_queue:
+cd /app && python3 src/scrapper/scrapper_agent.py -n -1
+
+# 3. The ingester (permanent): hangs on scrapper_json_queue:
+cd /app && python3 src/rolling_ragger/ingester_rag.py -n -1
+
+# 4. The monitor (permanent, the dashboard on :8009): hangs on
+#    monitor_json_queue; its 60s idle tick re-renders the charts for an
+#    active viewer and runs the eviction / snapshot-due check:
+cd /app && MONITOR_HOST=0.0.0.0 python3 src/monitor_server.py
+
+Stopping: SIGINT / SIGTERM on any of them - the in-flight message stays
+unacknowledged at the broker and is requeued (no story is lost); the
+broker itself outlives the workers (a dead channel / connection is
+reconnected transparently, the push consumer is re-registered, the wait
+continues - the local liveness gate is RABBIT_IDLE_CHECK_S, default 30s).
+
