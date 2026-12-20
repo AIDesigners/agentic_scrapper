@@ -167,3 +167,18 @@ broker itself outlives the workers (a dead channel / connection is
 reconnected transparently, the push consumer is re-registered, the wait
 continues - the local liveness gate is RABBIT_IDLE_CHECK_S, default 30s).
 
+
+Git merging commands:
+git fetch origin
+git switch main
+git merge --ff-only origin/main
+
+Either:
+git branch -d your-branch
+Or:
+git switch other-branch
+git rebase main
+
+Note:
+git log --oneline --grap
+
