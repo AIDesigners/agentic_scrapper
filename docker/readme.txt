@@ -70,6 +70,10 @@ in browser:  http://localhost:6080/vnc.html
 
 Code server
 in terminal: ssh -N -J ayakovenko@ssh.ifowonco.com -L 8080:127.0.0.1:8080 ayakovenko@janus
+
+if you are on MAC, use this command:
+ssh -N -p 26 -J ayakovenko@ssh.ifowonco.com -L 8080:127.0.0.1:8080  ayakovenko@janus
+
 in browser:  http://localhost:8080
 Monitor
 in terminal: ssh -N -J ayakovenko@ssh.ifowonco.com -L 8009:127.0.0.1:8009 ayakovenko@janus
