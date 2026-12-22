@@ -54,6 +54,12 @@ RUN apt-get update && apt-get install -y \
     fonts-noto \
     fonts-noto-cjk \
     fonts-noto-color-emoji \
+    librsvg2-common \
+    libgdk-pixbuf2.0-bin \
+    shared-mime-info \
+    adwaita-icon-theme \
+    bubblewrap \
+    glycin-loaders \
     texlive-latex-base \
     texlive-latex-extra \
     texlive-fonts-recommended \
@@ -61,6 +67,10 @@ RUN apt-get update && apt-get install -y \
     latexmk \
     && apt-get clean
 
+RUN chmod u+s /usr/bin/bwrap && \
+    update-mime-database /usr/share/mime && \
+    /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders --update-cache && \
+    gtk-update-icon-cache -f /usr/share/icons/Adwaita
 
 #
 # Python packages
@@ -152,21 +162,9 @@ RUN wget -q \
     rm -f google-chrome-stable_current_amd64.deb
 
 
-RUN cat > /usr/local/bin/chromium <<'EOF'
-#!/bin/bash
-
-exec google-chrome \
-    --user-data-dir="/chromium-profile" \
-    --use-gl=angle \
-    --use-angle=vulkan \
-    --enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan,VaapiVideoDecoder \
-    --ignore-gpu-blocklist \
-    --enable-gpu-rasterization \
-    --enable-zero-copy \
-    "$@"
-EOF
-
+COPY start_chromium.sh /usr/local/bin/chromium
 RUN chmod +x /usr/local/bin/chromium
+
 
 # Add hardware acceleration in browser
 RUN usermod -aG video,render "${USERNAME}"
