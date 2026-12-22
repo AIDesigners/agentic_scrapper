@@ -45,7 +45,9 @@ services:
       - ../../app:/app
       - ../../storage:/storage
       - ../../chromium-profile:/chromium-profile
-
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
 
   postgres:
     image: pgvector/pgvector:pg18
